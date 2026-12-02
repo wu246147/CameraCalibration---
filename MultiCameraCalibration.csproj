@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="Current" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>MultiCameraCalibration</AssemblyName>
+    <ProjectGuid>{7037304C-7328-44DE-B247-A2360CD49C54}</ProjectGuid>
+    <RootNamespace>MultiCameraCalibration</RootNamespace>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <Optimize Condition="'$(Configuration)' == 'Release'">true</Optimize>
+    <DebugType>portable</DebugType>
+    <LightPlaneProjectDir Condition="'$(LightPlaneProjectDir)' == ''">$(MSBuildThisFileDirectory)..\CameraCalibration - 光平面标定</LightPlaneProjectDir>
+    <HalconManagedDll Condition="'$(HalconManagedDll)' == ''">$(HALCONROOT)\bin\dotnet35\halcondotnet.dll</HalconManagedDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Xml.Linq" />
+    <Reference Include="halcondotnet">
+      <HintPath>$(HalconManagedDll)</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="CameraGroup.cs" />
+    <Compile Include="CalibrationSession.cs" />
+    <Compile Include="CalibrationFiles.cs" />
+    <Compile Include="CalibrationForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="CalibrationForm.Designer.cs">
+      <DependentUpon>CalibrationForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="$(LightPlaneProjectDir)\BaslerCamera\MVCamera.cs">
+      <Link>CameraSdk\MVCamera.cs</Link>
+    </Compile>
+    <None Include="App.config" />
+  </ItemGroup>
+  <Target Name="CheckCalibrationDependencies" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(HalconManagedDll)')" Text="找不到 HALCON .NET 程序集，请设置 HALCONROOT 或 HalconManagedDll。" />
+    <Error Condition="!Exists('$(LightPlaneProjectDir)\BaslerCamera\MVCamera.cs')" Text="找不到光平面标定项目的相机 SDK 封装，请设置 LightPlaneProjectDir。" />
+  </Target>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

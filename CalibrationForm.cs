@@ -1,0 +1,640 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using HalconDotNet;
+
+namespace MultiCameraCalibration
+{
+    /// <summary>
+    /// 提供多相机标定的操作界面。窗体持有相机组、固定内参会话、图像组及标定结果。
+    /// UI 事件串行提交后台操作，忙碌期间禁止修改、移除和关闭，避免任务仍在使用 HALCON 或相机句柄。
+    /// </summary>
+    public partial class CalibrationForm : Form
+    {
+        private readonly List<ImageGroup> imageGroups = new List<ImageGroup>();
+        private readonly Dictionary<int, GroupInspection> inspections = new Dictionary<int, GroupInspection>();
+        private CalibrationSession session;
+        private CameraGroup cameraGroup;
+        private CalibrationResult result;
+        private bool busy;
+        private bool refreshingSelection;
+        private int nextGroupNumber = 1;
+
+        /// <summary>已有设备或图像时，保持图像和设备对相机 ID 及内参的绑定。</summary>
+        private bool ConfigurationLocked => cameraGroup != null || imageGroups.Count > 0;
+
+        /// <summary>当前图像组，未选中时为空。</summary>
+        private ImageGroup SelectedGroup => groupList.SelectedIndex >= 0 ? imageGroups[groupList.SelectedIndex] : null;
+
+        /// <summary>
+        /// 创建表单并绑定控件事件。打开窗体不搜索或连接实体相机，允许直接配置离线标定。
+        /// </summary>
+        public CalibrationForm()
+        {
+            InitializeComponent();
+            discoverButton.Click += (sender, args) => Run("正在搜索相机…", DiscoverAsync);
+            addCameraButton.Click += (sender, args) => AddCamera();
+            removeCameraButton.Click += (sender, args) => RemoveCamera();
+            browseDescriptorButton.Click += (sender, args) => BrowseDescriptor();
+            cameraGrid.CellContentClick += BrowseIntrinsic;
+            cameraGrid.CellValueChanged += (sender, args) =>
+            {
+                if (args.RowIndex >= 0 && args.ColumnIndex != exposureColumn.Index)
+                    InvalidateConfiguration();
+            };
+            cameraGrid.SelectionChanged += (sender, args) => UpdateControls();
+            descriptorPath.TextChanged += (sender, args) => InvalidateConfiguration();
+            applyButton.Click += (sender, args) => Run("正在应用参数…", ApplyAsync);
+            connectButton.Click += (sender, args) => Run("正在连接全部相机…", ConnectAsync);
+            disconnectButton.Click += (sender, args) => Run("正在断开相机…", DisconnectAsync);
+            captureButton.Click += (sender, args) => Run("正在触发全部相机并检测标定板…", CaptureAsync);
+            importButton.Click += (sender, args) => ImportImages();
+            groupList.SelectedIndexChanged += (sender, args) => OnPreviewSelectionChanged();
+            previewCameras.SelectedIndexChanged += (sender, args) => OnPreviewSelectionChanged();
+            viewport.SizeChanged += (sender, args) => ShowPreview();
+            viewport.Paint += (sender, args) => ShowPreview();
+            removeGroupButton.Click += (sender, args) => RemoveGroups(false);
+            clearGroupsButton.Click += (sender, args) => RemoveGroups(true);
+            saveGroupButton.Click += (sender, args) => SaveImages(false);
+            saveAllButton.Click += (sender, args) => SaveImages(true);
+            calibrateButton.Click += (sender, args) => Run("正在执行固定内参联合标定…", CalibrateAsync);
+            savePosesButton.Click += (sender, args) => SavePoses();
+            statusLabel.Text = "添加至少两台相机的配置，选择各自内参与共用标定板描述文件。";
+            UpdateControls();
+        }
+
+        /// <summary>
+        /// 从界面提交一项操作，暂时限制可能冲突的编辑和操作。后台结果回到 UI 线程更新，
+        /// 出错时显示操作错误和各设备的具体原因。
+        /// </summary>
+        /// <param name="progress">执行期间显示在状态栏的文字。</param>
+        /// <param name="work">在 UI 线程发起的异步操作，阻塞的相机及文件工作由其交给后台。</param>
+        private async void Run(string progress, Func<Task> work)
+        {
+            if (busy)
+                return;
+
+            cameraGrid.EndEdit();
+            busy = true;
+            statusLabel.Text = progress;
+            UpdateControls();
+            try
+            {
+                await work();
+            }
+            catch (Exception ex)
+            {
+                ReportError(ex);
+            }
+            finally
+            {
+                busy = false;
+                UpdateControls();
+            }
+        }
+
+        /// <summary>
+        /// 按连接状态、选中项及标定队列更新按钮和编辑范围，避免图像配置与当前会话错位。
+        /// </summary>
+        private void UpdateControls()
+        {
+            bool editSetup = !busy && !ConfigurationLocked;
+            bool selected = groupList.SelectedIndex >= 0;
+            cameraGrid.Enabled = !busy;
+            cameraIdColumn.ReadOnly = !editSetup;
+            serialColumn.ReadOnly = !editSetup;
+            intrinsicColumn.ReadOnly = !editSetup;
+            descriptorPath.ReadOnly = !editSetup;
+            browseDescriptorButton.Enabled = editSetup;
+            discoverButton.Enabled = editSetup;
+            foundDevices.Enabled = editSetup;
+            addCameraButton.Enabled = editSetup;
+            removeCameraButton.Enabled = editSetup && cameraGrid.CurrentRow != null;
+            applyButton.Enabled = !busy;
+            connectButton.Enabled = !busy && cameraGroup == null;
+            disconnectButton.Enabled = !busy && cameraGroup != null;
+            captureButton.Enabled = !busy && cameraGroup != null;
+            importButton.Enabled = !busy;
+            groupList.Enabled = !busy;
+            previewCameras.Enabled = !busy && selected;
+            removeGroupButton.Enabled = !busy && selected;
+            clearGroupsButton.Enabled = !busy && imageGroups.Count > 0;
+            saveGroupButton.Enabled = !busy && selected;
+            saveAllButton.Enabled = !busy && imageGroups.Count > 0;
+            calibrateButton.Enabled = !busy && inspections.Values.Any(inspection => inspection.IsEligible);
+            savePosesButton.Enabled = !busy && result != null;
+            string reference = session == null ? "参考相机取最小 ID" : $"参考相机 ID {session.Cameras[0].Id}";
+            resultLabel.Text = result == null ? reference : $"{reference}  ·  RMS {result.Error:F4} px";
+        }
+
+        /// <summary>
+        /// 并行工作入口中的相机发现操作，后台枚举设备后更新可选序列号，不改变已填写的配置。
+        /// </summary>
+        /// <returns>设备列表更新完毕时完成的任务。</returns>
+        private async Task DiscoverAsync()
+        {
+            CameraDevice[] devices = await Task.Run(CameraGroup.Discover);
+            foundDevices.DataSource = devices;
+            foundDevices.SelectedIndex = devices.Length == 0 ? -1 : 0;
+            statusLabel.Text = $"发现 {devices.Length} 台相机。选择设备后可添加配置。";
+        }
+
+        /// <summary>
+        /// 添加一个可编辑配置。选中的已发现设备会填入序列号，也可继续添加空序列号的离线相机。
+        /// 自动编号取最小未使用的正整数，可在表格重设。
+        /// </summary>
+        private void AddCamera()
+        {
+            cameraGrid.EndEdit();
+            var takenIds = new HashSet<string>(cameraGrid.Rows.Cast<DataGridViewRow>()
+                .Select(row => Convert.ToString(row.Cells[cameraIdColumn.Index].Value)?.Trim()));
+            int id = 1;
+            while (takenIds.Contains(id.ToString(CultureInfo.InvariantCulture)))
+                id++;
+
+            var device = foundDevices.SelectedItem as CameraDevice;
+            cameraGrid.Rows.Add(id.ToString(CultureInfo.InvariantCulture), device?.Serial ?? "", "", "浏览…", "");
+            if (device != null)
+                foundDevices.SelectedIndex = foundDevices.SelectedIndex + 1 < foundDevices.Items.Count
+                    ? foundDevices.SelectedIndex + 1 : -1;
+            InvalidateConfiguration();
+        }
+
+        /// <summary>
+        /// 移除表格中当前相机配置，并释放旧配置所加载的内参。
+        /// </summary>
+        private void RemoveCamera()
+        {
+            if (cameraGrid.CurrentRow == null)
+                return;
+            cameraGrid.Rows.Remove(cameraGrid.CurrentRow);
+            InvalidateConfiguration();
+        }
+
+        /// <summary>
+        /// 选择全部相机共用的 HALCON 标定板描述文件。
+        /// </summary>
+        private void BrowseDescriptor()
+        {
+            using (var dialog = new OpenFileDialog { Filter = "HALCON 标定板描述|*.descr;*.cpd|所有文件|*.*" })
+            {
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    descriptorPath.Text = dialog.FileName;
+            }
+        }
+
+        /// <summary>
+        /// 响应相机表中的浏览按钮，为相应行选择独立的 HALCON 内参文件。
+        /// </summary>
+        /// <param name="sender">触发事件的相机表控件。</param>
+        /// <param name="args">包含被点击的相机行和列索引。</param>
+        private void BrowseIntrinsic(object sender, DataGridViewCellEventArgs args)
+        {
+            if (busy || ConfigurationLocked || args.RowIndex < 0 || args.ColumnIndex != browseIntrinsicsColumn.Index)
+                return;
+            using (var dialog = new OpenFileDialog { Filter = "HALCON 内参文件|*.cal;*.dat|所有文件|*.*" })
+            {
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    cameraGrid.Rows[args.RowIndex].Cells[intrinsicColumn.Index].Value = dialog.FileName;
+            }
+        }
+
+        /// <summary>
+        /// 丢弃旧的未锁定会话。修改 ID、序列号或文件路径后，下次操作会按整批配置重新读取文件。
+        /// </summary>
+        private void InvalidateConfiguration()
+        {
+            if (ConfigurationLocked)
+                return;
+            session?.Dispose();
+            session = null;
+            UpdateControls();
+        }
+
+        /// <summary>
+        /// 从表格读取并检查每行相机 ID，随后在后台加载内参与标定板描述文件。
+        /// 各相机按 ID 映射到固定索引，预览下拉框使用相同顺序。
+        /// </summary>
+        /// <returns>会话及对应预览选项已准备完成时结束的任务。</returns>
+        private async Task EnsureSessionAsync()
+        {
+            if (session != null)
+                return;
+            var cameras = new List<CameraInput>();
+            foreach (DataGridViewRow row in cameraGrid.Rows)
+            {
+                if (!int.TryParse(Convert.ToString(row.Cells[cameraIdColumn.Index].Value), out int id) || id < 1)
+                    throw new InvalidOperationException($"第 {row.Index + 1} 行的相机 ID 必须是正整数。");
+                string serial = Convert.ToString(row.Cells[serialColumn.Index].Value).Trim();
+                string path = Convert.ToString(row.Cells[intrinsicColumn.Index].Value).Trim();
+                cameras.Add(new CameraInput(id, serial, path));
+            }
+
+            string descriptor = descriptorPath.Text.Trim();
+            session = await Task.Run(() => new CalibrationSession(cameras, descriptor));
+            previewCameras.Items.Clear();
+            foreach (CameraInput camera in session.Cameras)
+                previewCameras.Items.Add($"相机 {camera.Id}  {camera.Serial}".TrimEnd());
+            previewCameras.SelectedIndex = 0;
+        }
+
+        /// <summary>
+        /// 读取每台相机的可选手动曝光，校验正数及有限范围后供批量连接或更新曝光使用。
+        /// </summary>
+        /// <returns>按相机 ID 索引的微秒数，空值表示保留原设置。</returns>
+        private Dictionary<int, float?> ReadExposures()
+        {
+            var exposures = new Dictionary<int, float?>();
+            foreach (DataGridViewRow row in cameraGrid.Rows)
+            {
+                int id = int.Parse(Convert.ToString(row.Cells[cameraIdColumn.Index].Value));
+                string text = Convert.ToString(row.Cells[exposureColumn.Index].Value).Trim();
+                float? exposure = null;
+                if (text.Length != 0)
+                {
+                    if (!float.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out float value) ||
+                        !(value > 0) || float.IsInfinity(value))
+                        throw new InvalidOperationException($"相机 {id} 的曝光必须是有效的正数，单位为微秒。");
+                    exposure = value;
+                }
+                exposures.Add(id, exposure);
+            }
+            return exposures;
+        }
+
+        /// <summary>
+        /// 应用各相机的固定内参和公共描述文件，并在已连接时将表格内设定的曝光批量下发设备。
+        /// </summary>
+        /// <returns>本轮参数应用结束时完成的任务。</returns>
+        private async Task ApplyAsync()
+        {
+            if (!ConfigurationLocked)
+                InvalidateConfiguration();
+            await EnsureSessionAsync();
+            var exposures = ReadExposures();
+            if (cameraGroup != null)
+                await Task.Run(() => cameraGroup.ApplyExposure(exposures));
+            statusLabel.Text = $"已应用 {session.Cameras.Count} 台相机的参数。参考相机 ID {session.Cameras[0].Id}。";
+        }
+
+        /// <summary>
+        /// 整批应用内参与描述文件，然后按配置序列号打开全部相机并启动软件触发采集流。
+        /// </summary>
+        /// <returns>整组成功打开并成为在线采集来源时完成的任务。</returns>
+        private async Task ConnectAsync()
+        {
+            await EnsureSessionAsync();
+            var exposures = ReadExposures();
+            cameraGroup = await Task.Run(() => CameraGroup.Connect(session.Cameras, exposures));
+            statusLabel.Text = $"已连接 {session.Cameras.Count} 台相机，可触发全部。";
+        }
+
+        /// <summary>
+        /// 移交相机组到后台释放 SDK 资源，保留当前图像和标定结果供离线查看和保存。
+        /// </summary>
+        /// <returns>相机组释放完成时结束的任务。</returns>
+        private async Task DisconnectAsync()
+        {
+            CameraGroup connected = cameraGroup;
+            cameraGroup = null;
+            await Task.Run(connected.Dispose);
+            statusLabel.Text = "已断开全部相机。";
+        }
+
+        /// <summary>
+        /// 对已连接相机执行一次整组触发，图像完整后进行临时模型检测并加入预览列表。
+        /// 相机取像失败会关闭整组，以免下次触发读到上一轮残留图像。
+        /// </summary>
+        /// <returns>本轮图像已检测并显示，或取像故障已清理后结束的任务。</returns>
+        private async Task CaptureAsync()
+        {
+            HImage[] images;
+            try
+            {
+                images = await Task.Run(cameraGroup.Capture);
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    await DisconnectAsync();
+                }
+                catch (Exception releaseError)
+                {
+                    throw new AggregateException(error, releaseError);
+                }
+                throw new InvalidOperationException("本轮取像失败，已断开相机组，请重新连接。 " + error.Message, error);
+            }
+            await AddInspectedGroupsAsync(new[] { new ImageGroup(nextGroupNumber, images) });
+        }
+
+        /// <summary>
+        /// 选择离线图像的根目录。后台按 ID 和文件名配对并读取文件，再逐组检测。
+        /// </summary>
+        private void ImportImages()
+        {
+            string folder = ChooseFolder("选择包含各相机图像子目录的根目录");
+            if (folder == null)
+                return;
+            Run("正在配对并检测离线图像…", async () =>
+            {
+                await EnsureSessionAsync();
+                List<ImageGroup> imported = await Task.Run(() => CalibrationFiles.LoadImages(folder, session.Cameras, nextGroupNumber));
+                await AddInspectedGroupsAsync(imported);
+            });
+        }
+
+        /// <summary>
+        /// 在独立的临时 HALCON 模型里检测新图像，保留所有完整组供用户查看，
+        /// 只有每台相机均检测通过的组会进入后续标定。异常时释放尚未进入会话的图像。
+        /// </summary>
+        /// <param name="newGroups">本轮采集或导入的完整图像组，所有权转移到此方法。</param>
+        /// <returns>新图像已检测并显示时结束的任务。</returns>
+        private async Task AddInspectedGroupsAsync(IReadOnlyList<ImageGroup> newGroups)
+        {
+            Dictionary<int, GroupInspection> checkedGroups;
+            int followingNumber;
+            try
+            {
+                followingNumber = checked(nextGroupNumber + newGroups.Count);
+                checkedGroups = await Task.Run(() => session.Inspect(newGroups));
+            }
+            catch
+            {
+                foreach (ImageGroup group in newGroups)
+                    group.Dispose();
+                throw;
+            }
+
+            int firstIndex = imageGroups.Count;
+            nextGroupNumber = followingNumber;
+            imageGroups.AddRange(newGroups);
+            foreach (var item in checkedGroups)
+                inspections.Add(item.Key, item.Value);
+            if (checkedGroups.Values.Any(inspection => inspection.IsEligible))
+                InvalidateResult();
+            RefreshGroupList(firstIndex);
+            ShowPreview();
+            statusLabel.Text = $"新增 {newGroups.Count} 组，{checkedGroups.Values.Count(inspection => inspection.IsEligible)} 组可用于标定。";
+        }
+
+        /// <summary>
+        /// 用户切换图像组或预览相机时，对当前组重新执行独立检测，更新预览及可标定状态。
+        /// 程序内部刷新列表时跳过重复事件，采集或导入已经为首次显示做过检测。
+        /// </summary>
+        private void OnPreviewSelectionChanged()
+        {
+            if (busy || refreshingSelection || SelectedGroup == null)
+                return;
+            ImageGroup group = SelectedGroup;
+            int selectedIndex = groupList.SelectedIndex;
+            Run($"正在检测第 {group.Number} 组…", async () =>
+            {
+                ShowPreview();
+                GroupInspection latest = (await Task.Run(() => session.Inspect(new[] { group })))[group.Number];
+                if (inspections[group.Number].IsEligible != latest.IsEligible)
+                    InvalidateResult();
+                inspections[group.Number] = latest;
+                RefreshGroupList(selectedIndex);
+                ShowPreview();
+                statusLabel.Text = latest.IsEligible ? $"第 {group.Number} 组可用于标定。" :
+                    $"第 {group.Number} 组检测未通过，可查看原因或移除本组。";
+            });
+        }
+
+        /// <summary>
+        /// 根据临时检测结果重建列表文本，恢复选中的组并屏蔽控件产生的中间切换事件。
+        /// </summary>
+        /// <param name="selectedIndex">要选中的列表索引，传入 -1 时清除选择。</param>
+        private void RefreshGroupList(int selectedIndex)
+        {
+            refreshingSelection = true;
+            groupList.BeginUpdate();
+            try
+            {
+                groupList.Items.Clear();
+                foreach (ImageGroup group in imageGroups)
+                {
+                    string state = inspections[group.Number].IsEligible ? "可用于标定" : "检测未通过";
+                    groupList.Items.Add($"第 {group.Number:D3} 组   ·   {state}");
+                }
+                if (selectedIndex >= 0 && selectedIndex < imageGroups.Count)
+                    groupList.SelectedIndex = selectedIndex;
+            }
+            finally
+            {
+                groupList.EndUpdate();
+                refreshingSelection = false;
+            }
+        }
+
+        /// <summary>
+        /// 绘制当前相机的原始图像，并用独立检测结果叠加标定点与坐标轴。
+        /// 按图像原始宽高比留边，详情框列出同组所有相机的通过状态或失败原因。
+        /// 仅在 UI 线程调用，图像须由当前会话继续持有。
+        /// </summary>
+        private void ShowPreview()
+        {
+            if (refreshingSelection || !viewport.IsHandleCreated || viewport.Width < 1 || viewport.Height < 1)
+                return;
+
+            HWindow window = viewport.HalconWindow;
+            window.ClearWindow();
+            ImageGroup group = SelectedGroup;
+            int index = previewCameras.SelectedIndex;
+            if (group == null || index < 0)
+            {
+                inspectionDetails.Clear();
+                return;
+            }
+
+            HImage image = group.Images[index];
+            image.GetImageSize(out int width, out int height);
+            double scale = Math.Max((double)width / viewport.Width, (double)height / viewport.Height);
+            int extraColumns = (int)Math.Ceiling(Math.Max(0, scale * viewport.Width - width) / 2);
+            int extraRows = (int)Math.Ceiling(Math.Max(0, scale * viewport.Height - height) / 2);
+            window.SetPart(-extraRows, -extraColumns, height - 1 + extraRows, width - 1 + extraColumns);
+            window.DispObj(image);
+            GroupInspection inspection = inspections[group.Number];
+            Observation observation = inspection.Observations[index];
+            if (observation != null)
+            {
+                using (var rows = new HTuple(observation.Rows))
+                using (var columns = new HTuple(observation.Columns))
+                {
+                    HOperatorSet.GenCrossContourXld(out HObject crosses, rows, columns, 10, Math.PI / 4);
+                    using (crosses)
+                    {
+                        window.SetColor("yellow");
+                        window.DispObj(crosses);
+                    }
+                }
+                window.SetColor("green");
+                for (int end = 1; end <= 2; end++)
+                {
+                    window.DispLine(observation.AxisRows[0], observation.AxisColumns[0],
+                        observation.AxisRows[end], observation.AxisColumns[end]);
+                    window.SetTposition((int)observation.AxisRows[end], (int)observation.AxisColumns[end]);
+                    window.WriteString(end == 1 ? "X" : "Y");
+                }
+            }
+
+            string text = string.Join(Environment.NewLine, session.Cameras.Select((camera, i) =>
+                inspection.Errors[i] == null ? $"相机 {camera.Id}：检测通过，{inspection.Observations[i].Rows.Length} 个标定点。" :
+                $"相机 {camera.Id}：{inspection.Errors[i]}"));
+            if (inspectionDetails.Text != text)
+                inspectionDetails.Text = text;
+        }
+
+        /// <summary>
+        /// 从内存移除选中组或全部组并释放对应图像。若标定使用过被移除的合格组，撤销上一轮结果。
+        /// 删除后若预览切到其他图像组，重新进行预览检测。
+        /// </summary>
+        /// <param name="all">为真时移除全部组，其他情况只移除当前选项。</param>
+        private void RemoveGroups(bool all)
+        {
+            int index = groupList.SelectedIndex;
+            ImageGroup[] removed = all ? imageGroups.ToArray() : new[] { imageGroups[index] };
+            if (removed.Any(group => inspections[group.Number].IsEligible))
+                InvalidateResult();
+            foreach (ImageGroup group in removed)
+            {
+                imageGroups.Remove(group);
+                inspections.Remove(group.Number);
+                group.Dispose();
+            }
+            RefreshGroupList(Math.Min(index, imageGroups.Count - 1));
+            UpdateControls();
+            if (SelectedGroup != null)
+                OnPreviewSelectionChanged();
+            else
+            {
+                ShowPreview();
+                statusLabel.Text = $"已移除 {removed.Length} 个图像组。";
+            }
+        }
+
+        /// <summary>
+        /// 保存当前选中组或整个图像列表。无论检测结果如何，写盘均保留各相机的原始图像。
+        /// </summary>
+        /// <param name="all">为真时保存所有图像组，其他情况只保存选中组。</param>
+        private void SaveImages(bool all)
+        {
+            string folder = ChooseFolder("选择图像批次的保存位置");
+            if (folder == null)
+                return;
+            IReadOnlyList<ImageGroup> groups = all ? imageGroups.ToArray() : new[] { SelectedGroup };
+            Run("正在保存图像…", async () =>
+            {
+                string path = await Task.Run(() => CalibrationFiles.SaveImages(folder, session.Cameras, groups));
+                statusLabel.Text = $"已保存 {groups.Count} 个图像组到 {path}";
+            });
+        }
+
+        /// <summary>
+        /// 从检测通过的图像组取快照，后台建立正式标定模型，重新提取观测并执行固定内参求解。
+        /// 预览模型、预览特征和未通过的图像组均不传入正式模型。
+        /// </summary>
+        /// <returns>新的外参和误差已可查看并保存时完成的任务。</returns>
+        private async Task CalibrateAsync()
+        {
+            ImageGroup[] accepted = imageGroups.Where(group => inspections[group.Number].IsEligible).ToArray();
+            CalibrationResult solved = await Task.Run(() => session.Calibrate(accepted));
+            InvalidateResult();
+            result = solved;
+            statusLabel.Text = $"标定完成，使用 {accepted.Length} 组，跳过 {imageGroups.Count - accepted.Length} 组。RMS {result.Error:F4} px。";
+        }
+
+        /// <summary>
+        /// 选择外参输出父目录并在后台导出 HALCON 位姿和坐标方向说明。
+        /// </summary>
+        private void SavePoses()
+        {
+            string folder = ChooseFolder("选择外参文件的保存位置");
+            if (folder == null)
+                return;
+            Run("正在保存外参…", async () =>
+            {
+                string path = await Task.Run(() => CalibrationFiles.SavePoses(folder, session.Cameras, result));
+                statusLabel.Text = $"外参已保存到 {path}";
+            });
+        }
+
+        /// <summary>
+        /// 释放旧外参并清空结果。有效图像组变化时，下次需针对当前队列重新求解。
+        /// </summary>
+        private void InvalidateResult()
+        {
+            result?.Dispose();
+            result = null;
+        }
+
+        /// <summary>
+        /// 打开已有目录选择对话框。
+        /// </summary>
+        /// <param name="description">向用户说明本次要选择哪个目录的文字。</param>
+        /// <returns>选中的完整目录路径，取消时为空。</returns>
+        private string ChooseFolder(string description)
+        {
+            using (var dialog = new FolderBrowserDialog { Description = description })
+                return dialog.ShowDialog(this) == DialogResult.OK ? dialog.SelectedPath : null;
+        }
+
+        /// <summary>
+        /// 显示批量任务产生的具体错误。合并异常逐项展开，以便定位不同设备的错误码。
+        /// </summary>
+        /// <param name="error">界面操作捕获的异常，允许包含多个相机或清理步骤的失败。</param>
+        private void ReportError(Exception error)
+        {
+            string message = error is AggregateException multiple
+                ? string.Join(Environment.NewLine, multiple.Flatten().InnerExceptions.Select(item => item.Message))
+                : error.Message;
+            if (!(error is AggregateException) && error.InnerException is AggregateException inner)
+                message += Environment.NewLine + string.Join(Environment.NewLine, inner.Flatten().InnerExceptions.Select(item => item.Message));
+            statusLabel.Text = message;
+            MessageBox.Show(this, message, "多相机标定", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        /// <summary>
+        /// 工作进行中延后关闭窗体，避免后台仍借用图像或硬件句柄时释放资源。
+        /// </summary>
+        /// <param name="e">窗体关闭事件参数，活动任务存在时取消本次关闭。</param>
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (busy)
+            {
+                e.Cancel = true;
+                statusLabel.Text = "当前操作尚未完成。";
+            }
+            base.OnFormClosing(e);
+        }
+
+        /// <summary>
+        /// 关闭窗体时释放相机组、外参、全部原图和会话内参。
+        /// 即使相机释放报错，也会继续释放 HALCON 资源。
+        /// </summary>
+        /// <param name="e">已结束的窗体关闭事件参数。</param>
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            try
+            {
+                cameraGroup?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                ReportError(ex);
+            }
+            finally
+            {
+                InvalidateResult();
+                foreach (ImageGroup group in imageGroups)
+                    group.Dispose();
+                session?.Dispose();
+                base.OnFormClosed(e);
+            }
+        }
+    }
+}

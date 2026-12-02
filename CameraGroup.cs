@@ -1,0 +1,461 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using BaslerCamera;
+using HalconDotNet;
+
+namespace MultiCameraCalibration
+{
+    /// <summary>
+    /// 保存 MVS 枚举得到的一台 GigE 或 USB3 设备。描述信息已复制到托管对象，
+    /// 可按序列号选中设备后创建设备句柄。枚举结果本身不持有打开的相机。
+    /// </summary>
+    internal sealed class CameraDevice
+    {
+        /// <summary>设备报告的序列号，用于连接时匹配用户设定的相机 ID。</summary>
+        public readonly string Serial;
+
+        /// <summary>设备报告的制造商，用于识别迈德威视的触发参数差异。</summary>
+        public readonly string Manufacturer;
+
+        /// <summary>MVS 创建设备句柄时使用的描述结构。</summary>
+        public readonly MvCamera.MV_CC_DEVICE_INFO NativeInfo;
+
+        /// <summary>界面设备列表使用的序列号、制造商和型号。</summary>
+        public string DisplayName { get; }
+
+        /// <summary>
+        /// 保存枚举后的设备身份信息，并生成设备列表使用的显示名称。
+        /// </summary>
+        /// <param name="serial">厂家报告的非空序列号。</param>
+        /// <param name="manufacturer">设备报告的制造商，迈德威视通常为 ChinaVision。</param>
+        /// <param name="model">设备报告的型号，用于界面区分设备。</param>
+        /// <param name="nativeInfo">从 MVS 枚举结果复制的设备描述。</param>
+        internal CameraDevice(string serial, string manufacturer, string model, MvCamera.MV_CC_DEVICE_INFO nativeInfo)
+        {
+            Serial = serial;
+            Manufacturer = manufacturer ?? string.Empty;
+            NativeInfo = nativeInfo;
+            DisplayName = $"{serial}  {manufacturer} {model}";
+        }
+    }
+
+    /// <summary>
+    /// 管理同一标定任务中的全部实体相机。复用光平面项目的 MVS 封装，
+    /// 每台相机使用独立句柄，并按 HALCON 配置索引保存。调用方要在后台串行发起连接、曝光修改、
+    /// 取像和关闭，组内才会为不同设备并行执行 SDK 调用。
+    /// </summary>
+    internal sealed class CameraGroup : IDisposable
+    {
+        /// <summary>从软件触发到取到图像的最大等待时间，单位为毫秒。</summary>
+        private const int FrameTimeoutMs = 5000;
+
+        /// <summary>同一配置索引下的用户 ID，用于定位 SDK 错误。</summary>
+        private readonly IReadOnlyList<CameraInput> cameras;
+
+        /// <summary>各相机的独立 MVS 封装实例，未创建设备时也可持有此对象。</summary>
+        private readonly MvCamera[] handles;
+
+        /// <summary>对应句柄已经创建，关闭时必须调用 DestroyDevice。</summary>
+        private readonly bool[] created;
+
+        /// <summary>对应设备已经打开，关闭时必须调用 CloseDevice。</summary>
+        private readonly bool[] opened;
+
+        /// <summary>对应设备已经启动采集，关闭时须先停止采集。</summary>
+        private readonly bool[] streaming;
+
+        /// <summary>
+        /// 为固定相机列表建立句柄和生命周期状态，不在构造时访问设备。
+        /// </summary>
+        /// <param name="cameras">按相机 ID 升序排列的配置，列表在相机组释放前保持有效。</param>
+        private CameraGroup(IReadOnlyList<CameraInput> cameras)
+        {
+            this.cameras = cameras;
+            handles = new MvCamera[cameras.Count];
+            created = new bool[cameras.Count];
+            opened = new bool[cameras.Count];
+            streaming = new bool[cameras.Count];
+        }
+
+        /// <summary>
+        /// 枚举 MVS 可见的 GigE Vision 和 USB3 Vision 设备，复制原生描述并解析厂家、型号和序列号。
+        /// 枚举时不得另行调用 MVS 枚举，以免驱动重用设备列表。
+        /// </summary>
+        /// <returns>按序列号排序的设备列表，无设备时返回空数组。</returns>
+        public static CameraDevice[] Discover()
+        {
+            var list = new MvCamera.MV_CC_DEVICE_INFO_LIST();
+            int status = MvCamera.MV_CC_EnumDevices_NET(MvCamera.MV_GIGE_DEVICE | MvCamera.MV_USB_DEVICE, ref list);
+            if (status != MvCamera.MV_OK)
+                throw new InvalidOperationException($"搜索相机失败，MVS 错误码 0x{status:X8}。");
+
+            var devices = new List<CameraDevice>();
+            for (int i = 0; i < list.nDeviceNum; i++)
+            {
+                var native = Marshal.PtrToStructure<MvCamera.MV_CC_DEVICE_INFO>(list.pDeviceInfo[i]);
+                bool isGigE = native.nTLayerType == MvCamera.MV_GIGE_DEVICE;
+                byte[] bytes = isGigE ? native.SpecialInfo.stGigEInfo : native.SpecialInfo.stUsb3VInfo;
+                var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                try
+                {
+                    IntPtr address = pin.AddrOfPinnedObject();
+                    if (isGigE)
+                    {
+                        var info = Marshal.PtrToStructure<MvCamera.MV_GIGE_DEVICE_INFO>(address);
+                        devices.Add(new CameraDevice(info.chSerialNumber, info.chManufacturerName, info.chModelName, native));
+                    }
+                    else
+                    {
+                        var info = Marshal.PtrToStructure<MvCamera.MV_USB3_DEVICE_INFO>(address);
+                        devices.Add(new CameraDevice(info.chSerialNumber, info.chManufacturerName, info.chModelName, native));
+                    }
+                }
+                finally
+                {
+                    pin.Free();
+                }
+            }
+            return devices.Where(device => !string.IsNullOrWhiteSpace(device.Serial))
+                .OrderBy(device => device.Serial, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+
+        /// <summary>
+        /// 先按硬件序列号绑定所有相机，再并行打开、设置软件触发及曝光、启动采集。
+        /// 任一台出错时，等待其他设备操作结束并回收整个相机组，避免形成部分在线的会话。
+        /// </summary>
+        /// <param name="cameras">固定标定配置，要求每台相机有唯一的非空硬件序列号。</param>
+        /// <param name="exposures">按用户相机 ID 索引的曝光时间，单位为微秒，空值沿用设备设置。</param>
+        /// <returns>完整在线的相机组，由调用方负责关闭。</returns>
+        public static CameraGroup Connect(IReadOnlyList<CameraInput> cameras, IReadOnlyDictionary<int, float?> exposures)
+        {
+            if (cameras.Any(camera => camera.Serial.Length == 0))
+                throw new InvalidOperationException("连接前请为每个相机 ID 填写设备序列号。");
+
+            CameraDevice[] discovered = Discover();
+            var selected = new CameraDevice[cameras.Count];
+            for (int i = 0; i < cameras.Count; i++)
+            {
+                CameraInput camera = cameras[i];
+                CameraDevice[] matches = discovered.Where(device =>
+                    string.Equals(device.Serial, camera.Serial, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (matches.Length != 1)
+                    throw new InvalidOperationException($"相机 {camera.Id} 未能唯一匹配序列号 {camera.Serial}，匹配到 {matches.Length} 台设备。");
+                selected[i] = matches[0];
+            }
+
+            var group = new CameraGroup(cameras);
+            try
+            {
+                Parallel.For(0, cameras.Count, index => group.Open(index, selected[index], exposures[cameras[index].Id]));
+                return group;
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    group.Dispose();
+                }
+                catch (AggregateException releaseError)
+                {
+                    throw new AggregateException(error, releaseError);
+                }
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 并行设置当前已连接相机的手动曝光。每台相机独立生效，失败时异常包含相机 ID 和 SDK 错误码，
+        /// 已成功设置的相机保留新曝光，可修正失败项后重试。
+        /// </summary>
+        /// <param name="exposures">以相机 ID 索引的曝光时间，单位为微秒，空值跳过该设备。</param>
+        public void ApplyExposure(IReadOnlyDictionary<int, float?> exposures)
+        {
+            Parallel.For(0, cameras.Count, i => SetExposure(i, exposures[cameras[i].Id]));
+        }
+
+        /// <summary>
+        /// 并行清空各设备的残留图像，然后分两步执行软件触发和取帧。
+        /// 所有相机触发指令发出后才等待图像，避免前一台相机的曝光和传输延迟后续触发。
+        /// 任一设备出错时保留错误并释放本轮已取得的图像，调用方应关闭并重新连接以清除待处理触发。
+        /// </summary>
+        /// <returns>按配置索引排列的完整图像组，图像所有权交给调用方。</returns>
+        public HImage[] Capture()
+        {
+            var images = new HImage[cameras.Count];
+            try
+            {
+                Parallel.For(0, cameras.Count, i => Check(i, handles[i].MV_CC_ClearImageBuffer_NET(), "清空图像缓存"));
+                TriggerTogether();
+                Parallel.For(0, cameras.Count, i => images[i] = ReadFrame(i));
+                return images;
+            }
+            catch
+            {
+                foreach (HImage image in images)
+                    image?.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 为每台相机准备一个软件触发任务，全部任务到达起跑点后再统一放行。
+        /// 任务在设备回传图像前结束，减少线程池调度和逐台等待造成的间隔。
+        /// </summary>
+        /// <remarks>触发时刻仍受系统调度、网络和相机固件影响。</remarks>
+        private void TriggerTogether()
+        {
+            using (var ready = new CountdownEvent(cameras.Count))
+            using (var start = new ManualResetEventSlim())
+            {
+                var workers = new List<Task>(cameras.Count);
+                bool armed = false;
+                try
+                {
+                    for (int i = 0; i < cameras.Count; i++)
+                    {
+                        int index = i;
+                        workers.Add(Task.Factory.StartNew(() =>
+                        {
+                            ready.Signal();
+                            start.Wait();
+                            if (armed)
+                                Check(index, handles[index].MV_CC_TriggerSoftwareExecute_NET(), "软件触发");
+                        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                    }
+                    ready.Wait();
+                    armed = true;
+                }
+                finally
+                {
+                    start.Set();
+                    Task.WaitAll(workers.ToArray());
+                }
+            }
+        }
+
+        /// <summary>
+        /// 创建设备、独占打开并配置单帧软件触发。迈德威视使用参考项目的 ChinaVision 参数，
+        /// 海康和其他标准设备优先用 GenICam 符号值配置。安装示例使用的触发模式后启动采集流。
+        /// </summary>
+        /// <param name="index">相机在组内的连续索引。</param>
+        /// <param name="device">已按序列号唯一匹配的设备描述。</param>
+        /// <param name="exposure">手动曝光时间，单位为微秒，空值沿用设备设置。</param>
+        private void Open(int index, CameraDevice device, float? exposure)
+        {
+            var camera = new MvCamera();
+            handles[index] = camera;
+            MvCamera.MV_CC_DEVICE_INFO native = device.NativeInfo;
+            Check(index, camera.MV_CC_CreateDevice_NET(ref native), "创建设备");
+            created[index] = true;
+            Check(index, camera.MV_CC_OpenDevice_NET(), "打开设备");
+            opened[index] = true;
+
+            Check(index, camera.MV_CC_SetEnumValue_NET("TriggerMode", (uint)Cam.TriggerMode.Off), "关闭旧触发配置");
+            bool isMindVision = string.Equals(device.Manufacturer, "ChinaVision", StringComparison.OrdinalIgnoreCase) ||
+                device.Manufacturer.IndexOf("MindVision", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isMindVision)
+            {
+                // ChinaVision 固件的软件触发枚举为 1，每次触发只接收一帧。
+                Check(index, camera.MV_CC_SetEnumValue_NET("TriggerMode", (uint)Cam.TriggerMode.On), "开启触发模式");
+                Check(index, camera.MV_CC_SetEnumValue_NET("TriggerSource", 1), "设置软件触发源");
+                Check(index, camera.MV_CC_SetIntValueEx_NET("TriggerCount", 1), "设置单帧触发");
+                Check(index, camera.MV_CC_SetIntValueEx_NET("TriggerInterval", 0), "设置触发间隔");
+            }
+            else
+            {
+                Check(index, camera.MV_CC_SetEnumValue_NET("AcquisitionMode", (uint)Cam.AcquisitionMode.Continuous), "设置连续采集流");
+                int selector = camera.MV_CC_SetEnumValueByString_NET("TriggerSelector", "FrameStart");
+                if (selector != MvCamera.MV_OK)
+                {
+                    // 部分海康固件使用 FrameBurstStart，通过帧数限制仍保持一触发一图。
+                    Check(index, camera.MV_CC_SetEnumValueByString_NET("TriggerSelector", "FrameBurstStart"), "选择帧触发");
+                    Check(index, camera.MV_CC_SetIntValueEx_NET("AcquisitionBurstFrameCount", 1), "设置单帧触发");
+                }
+                Check(index, camera.MV_CC_SetEnumValue_NET("TriggerMode", (uint)Cam.TriggerMode.On), "开启触发模式");
+                int source = camera.MV_CC_SetEnumValueByString_NET("TriggerSource", "Software");
+                if (source != MvCamera.MV_OK)
+                    Check(index, camera.MV_CC_SetEnumValue_NET("TriggerSource", (uint)MvCamera.MV_CAM_TRIGGER_SOURCE.MV_TRIGGER_SOURCE_SOFTWARE),
+                        "设置软件触发源");
+            }
+
+            SetExposure(index, exposure);
+            Check(index, camera.MV_CC_StartGrabbing_NET(), "启动采集");
+            streaming[index] = true;
+        }
+
+        /// <summary>
+        /// 关闭目标相机的自动曝光并写入手动曝光时间。空值表示保持设备当前曝光模式及数值。
+        /// </summary>
+        /// <param name="index">目标相机的组内索引。</param>
+        /// <param name="exposure">大于零的曝光时间，单位为微秒，设备负责校验型号范围。</param>
+        private void SetExposure(int index, float? exposure)
+        {
+            if (!exposure.HasValue)
+                return;
+
+            MvCamera camera = handles[index];
+            Check(index, camera.MV_CC_SetEnumValue_NET("ExposureAuto", (uint)Cam.ExposureAuto.Off), "关闭自动曝光");
+            Check(index, camera.MV_CC_SetFloatValue_NET("ExposureTime", exposure.Value), "设置曝光时间");
+        }
+
+        /// <summary>
+        /// 从 MVS 取得已触发的帧并复制为独立的 HALCON 图像。紧凑 Mono8 和 RGB8 直接复制，
+        /// 其他格式交给 SDK 转换。无论转换结果如何，都在返回前归还驱动缓冲。
+        /// </summary>
+        /// <param name="index">已触发的相机在组内的索引。</param>
+        /// <returns>独立于 MVS 帧缓冲的 HALCON 图像，由调用方释放。</returns>
+        private HImage ReadFrame(int index)
+        {
+            MvCamera camera = handles[index];
+            var frame = new MvCamera.MV_FRAME_OUT();
+            Check(index, camera.MV_CC_GetImageBuffer_NET(ref frame, FrameTimeoutMs), "读取图像");
+            HImage image = null;
+            try
+            {
+                try
+                {
+                    var info = frame.stFrameInfo;
+                    if (info.nWidth == 0 || info.nHeight == 0 || frame.pBufAddr == IntPtr.Zero)
+                        throw new InvalidOperationException($"相机 {cameras[index].Id} 返回了空图像。");
+
+                    // Bayer 和 Mono 的 PFNC 分类位可能相同，按 SDK 枚举区分以保留彩色图像。
+                    bool mono = info.enPixelType.ToString().StartsWith("PixelType_Gvsp_Mono", StringComparison.Ordinal);
+                    var target = mono ? MvCamera.MvGvspPixelType.PixelType_Gvsp_Mono8 : MvCamera.MvGvspPixelType.PixelType_Gvsp_RGB8_Packed;
+                    int bytes = checked(info.nWidth * info.nHeight * (mono ? 1 : 3));
+                    if (info.enPixelType == target && info.nFrameLen == bytes)
+                    {
+                        image = CopyImage(frame.pBufAddr, info.nWidth, info.nHeight, mono);
+                    }
+                    else
+                    {
+                        IntPtr buffer = Marshal.AllocHGlobal(bytes);
+                        try
+                        {
+                            var conversion = new MvCamera.MV_PIXEL_CONVERT_PARAM
+                            {
+                                nWidth = info.nWidth,
+                                nHeight = info.nHeight,
+                                enSrcPixelType = info.enPixelType,
+                                pSrcData = frame.pBufAddr,
+                                nSrcDataLen = info.nFrameLen,
+                                enDstPixelType = target,
+                                pDstBuffer = buffer,
+                                nDstBufferSize = (uint)bytes,
+                                nRes = new uint[4]
+                            };
+                            Check(index, camera.MV_CC_ConvertPixelType_NET(ref conversion), "转换像素格式");
+                            if (conversion.nDstLen != bytes)
+                                throw new InvalidOperationException($"相机 {cameras[index].Id} 转换后的图像长度异常。");
+                            image = CopyImage(buffer, info.nWidth, info.nHeight, mono);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(buffer);
+                        }
+                    }
+                }
+                finally
+                {
+                    Check(index, camera.MV_CC_FreeImageBuffer_NET(ref frame), "归还图像缓存");
+                }
+                return image;
+            }
+            catch
+            {
+                image?.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 将紧凑排列的 8 位单通道或 RGB 像素写入 HALCON 自有的图像内存。
+        /// </summary>
+        /// <param name="buffer">有效的像素缓冲指针，调用期间须保持有效。</param>
+        /// <param name="width">图像像素宽度，大于零。</param>
+        /// <param name="height">图像像素高度，大于零。</param>
+        /// <param name="mono">为真时采用单通道，否则缓冲按 RGB 顺序交错。</param>
+        /// <returns>已复制的 HALCON 图像，调用方负责释放。</returns>
+        private static HImage CopyImage(IntPtr buffer, int width, int height, bool mono)
+        {
+            if (mono)
+                return new HImage("byte", width, height, buffer);
+
+            var image = new HImage();
+            try
+            {
+                image.GenImageInterleaved(buffer, "rgb", width, height, -1, "byte", 0, 0, 0, 0, -1, 0);
+                return image;
+            }
+            catch
+            {
+                image.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 将 MVS 错误码转换成带相机身份和操作名称的异常。
+        /// </summary>
+        /// <param name="index">执行操作的相机在组内的索引。</param>
+        /// <param name="status">MVS 返回值，只有 MV_OK 表示成功。</param>
+        /// <param name="operation">显示给用户的操作描述。</param>
+        private void Check(int index, int status, string operation)
+        {
+            if (status != MvCamera.MV_OK)
+                throw new InvalidOperationException($"相机 {cameras[index].Id}（{cameras[index].Serial}）{operation}失败，MVS 错误码 0x{status:X8}。");
+        }
+
+        /// <summary>
+        /// 依次停止采集、关闭设备并销毁句柄。即使个别 SDK 操作失败也尝试释放其他设备，
+        /// 完成后合并报告释放错误。调用前须结束所有取像、设参和连接任务。
+        /// </summary>
+        public void Dispose()
+        {
+            var errors = new List<Exception>();
+            for (int i = 0; i < handles.Length; i++)
+            {
+                MvCamera camera = handles[i];
+                if (streaming[i])
+                {
+                    Release(i, camera.MV_CC_StopGrabbing_NET, "停止采集", errors);
+                    streaming[i] = false;
+                }
+                if (opened[i])
+                {
+                    Release(i, camera.MV_CC_CloseDevice_NET, "关闭设备", errors);
+                    opened[i] = false;
+                }
+                if (created[i])
+                {
+                    Release(i, camera.MV_CC_DestroyDevice_NET, "销毁设备句柄", errors);
+                    created[i] = false;
+                }
+            }
+            if (errors.Count > 0)
+                throw new AggregateException(errors);
+        }
+
+        /// <summary>
+        /// 执行一项 MVS 释放操作并记录异常，使后续清理仍能继续。
+        /// </summary>
+        /// <param name="index">需要释放资源的相机在组内的索引。</param>
+        /// <param name="release">释放相应设备资源并返回 MVS 状态码的操作。</param>
+        /// <param name="operation">出错时显示的释放步骤名称。</param>
+        /// <param name="errors">收集释放错误的列表，由关闭流程统一报告。</param>
+        private void Release(int index, Func<int> release, string operation, List<Exception> errors)
+        {
+            try
+            {
+                Check(index, release(), operation);
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        }
+    }
+}

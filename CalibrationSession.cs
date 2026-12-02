@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using HalconDotNet;
+
+namespace MultiCameraCalibration
+{
+    /// <summary>
+    /// 表示用户给单台相机指定的固定标定配置。ID 用于分组及命名，序列号用于绑定实体设备，
+    /// 内参路径指向该相机在当前成像尺寸和光学条件下取得的 HALCON 内参文件。
+    /// </summary>
+    internal sealed class CameraInput
+    {
+        /// <summary>用户指定的正整数相机 ID，同一标定任务内唯一。</summary>
+        public readonly int Id;
+
+        /// <summary>用于连接的硬件序列号。离线导入时允许为空。</summary>
+        public readonly string Serial;
+
+        /// <summary>HALCON 内参文件的完整路径。</summary>
+        public readonly string IntrinsicPath;
+
+        /// <summary>
+        /// 保存相机身份和内参路径，供整批参数校验、设备绑定及结果导出使用。
+        /// </summary>
+        /// <param name="id">同一任务内唯一的正整数相机 ID。</param>
+        /// <param name="serial">硬件序列号，离线任务传空字符串。</param>
+        /// <param name="intrinsicPath">HALCON 内参文件完整路径。</param>
+        public CameraInput(int id, string serial, string intrinsicPath)
+        {
+            Id = id;
+            Serial = serial;
+            IntrinsicPath = intrinsicPath;
+        }
+    }
+
+    /// <summary>
+    /// 保存一轮同时采集或按同名文件配对导入的图像。图像按标定配置中的相机索引排列，
+    /// 由该对象统一持有和释放。访问图像期间，调用方不得并发移除或释放本组。
+    /// </summary>
+    internal sealed class ImageGroup : IDisposable
+    {
+        /// <summary>会话内唯一的采集组编号，用于界面、错误定位和存盘。</summary>
+        public readonly int Number;
+
+        /// <summary>图像引用按相机 ID 升序排列，由本组持有。</summary>
+        public readonly HImage[] Images;
+
+        /// <summary>
+        /// 接管一组完整的 HALCON 图像，使图像与本组编号共同进入会话。
+        /// </summary>
+        /// <param name="number">会话内唯一的正整数图像组编号。</param>
+        /// <param name="images">每个配置索引对应一张非空图像。调用后由本组负责释放。</param>
+        public ImageGroup(int number, HImage[] images)
+        {
+            Number = number;
+            Images = images;
+        }
+
+        /// <summary>
+        /// 释放本组所有 HALCON 图像。先结束预览、写盘或标定，再调用此方法。
+        /// </summary>
+        public void Dispose()
+        {
+            foreach (HImage image in Images)
+                image.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 表示单张图像上用于预览的标定点和标定板坐标轴投影。各行列数组一一对应，
+    /// 坐标轴的三个元素依次为原点、X 轴端点和 Y 轴端点，坐标单位均为像素。
+    /// </summary>
+    internal sealed class Observation
+    {
+        /// <summary>检测出的标定点行坐标，单位为像素。</summary>
+        public readonly double[] Rows;
+
+        /// <summary>检测出的标定点列坐标，单位为像素。</summary>
+        public readonly double[] Columns;
+
+        /// <summary>标定板原点、X 轴端点及 Y 轴端点的行坐标，单位为像素。</summary>
+        public readonly double[] AxisRows;
+
+        /// <summary>标定板原点、X 轴端点及 Y 轴端点的列坐标，单位为像素。</summary>
+        public readonly double[] AxisColumns;
+
+        /// <summary>
+        /// 保存从 HALCON 模型中提取的预览数据，使界面在模型释放后仍可显示标记和坐标轴。
+        /// </summary>
+        /// <param name="rows">标定点的像素行坐标，尺寸与列坐标相同。</param>
+        /// <param name="columns">标定点的像素列坐标，尺寸与行坐标相同。</param>
+        /// <param name="axisRows">原点、X 轴和 Y 轴端点三个像素行坐标。</param>
+        /// <param name="axisColumns">原点、X 轴和 Y 轴端点三个像素列坐标。</param>
+        public Observation(double[] rows, double[] columns, double[] axisRows, double[] axisColumns)
+        {
+            Rows = rows;
+            Columns = columns;
+            AxisRows = axisRows;
+            AxisColumns = axisColumns;
+        }
+    }
+
+    /// <summary>
+    /// 保存一组图像逐相机的检测结论。索引与会话中的相机顺序一致，
+    /// 所有相机均找到标定板且尺寸匹配时，整组才可进入联合标定。
+    /// </summary>
+    internal sealed class GroupInspection
+    {
+        /// <summary>逐相机的预览点及坐标轴，未通过检测的相机对应项为空。</summary>
+        public readonly Observation[] Observations;
+
+        /// <summary>逐相机的失败原因，检测通过的相机对应项为空。</summary>
+        public readonly string[] Errors;
+
+        /// <summary>所有相机均通过检测时为真。</summary>
+        public bool IsEligible => Errors.All(error => error == null);
+
+        /// <summary>
+        /// 保存本轮逐相机的检测结果，供预览和标定队列使用。数组在传入后应保持稳定。
+        /// </summary>
+        /// <param name="observations">按相机索引排列的预览观测。</param>
+        /// <param name="errors">与观测一一对应的错误原因，成功项为空。</param>
+        public GroupInspection(Observation[] observations, string[] errors)
+        {
+            Observations = observations;
+            Errors = errors;
+        }
+    }
+
+    /// <summary>
+    /// 持有一次联合标定的误差和外参。外参数组按相机 ID 升序排列，
+    /// 每个位姿把对应相机坐标中的点变换到参考相机坐标。释放后不得再导出位姿。
+    /// </summary>
+    internal sealed class CalibrationResult : IDisposable
+    {
+        /// <summary>HALCON 返回的模型重投影均方根误差，单位为像素。</summary>
+        public readonly double Error;
+
+        /// <summary>每台相机相对于参考相机的 HALCON 位姿，平移单位为米。</summary>
+        public readonly HTuple[] Poses;
+
+        /// <summary>
+        /// 接管已校验的位姿，供界面显示误差并导出外参。
+        /// </summary>
+        /// <param name="error">联合标定的重投影均方根误差，单位为像素。</param>
+        /// <param name="poses">HALCON 位姿元组，所有权转移给本结果。</param>
+        public CalibrationResult(double error, HTuple[] poses)
+        {
+            Error = error;
+            Poses = poses;
+        }
+
+        /// <summary>
+        /// 释放用于外参导出的 HALCON 位姿元组。调用前须结束显示和文件导出。
+        /// </summary>
+        public void Dispose()
+        {
+            foreach (HTuple pose in Poses)
+                pose.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 保存一组已从文件加载的固定内参和公共标定板描述路径，并按双相机 HDevelop 示例完成联合标定。
+    /// 用户 ID 按升序映射到 HALCON 连续索引，索引 0 恒为参考相机。实例持有 HALCON 内参元组，
+    /// 调用方应串行调用并在采集、导入和求解结束后释放实例。
+    /// </summary>
+    internal sealed class CalibrationSession : IDisposable
+    {
+        /// <summary>按 ID 升序排列的相机配置，首项为参考相机。</summary>
+        public readonly IReadOnlyList<CameraInput> Cameras;
+
+        /// <summary>记录 HALCON 描述文件路径，用于每次重建联合标定模型。</summary>
+        private readonly string descriptor;
+
+        /// <summary>原始 HALCON 内参元组，按相机索引排列并由会话持有。</summary>
+        private readonly HTuple[] intrinsics;
+
+        /// <summary>每台相机标定内参所用图像的尺寸，单位为像素。</summary>
+        private readonly (int Width, int Height)[] sizes;
+
+        /// <summary>
+        /// 校验相机 ID、序列号、内参格式及标定板描述文件。先按相机 ID 排序，再加载每台相机的内参，
+        /// 并试建模型校验描述文件。加载失败时释放已读取的元组，异常包含出错文件或相机 ID。
+        /// </summary>
+        /// <param name="cameras">至少两台相机的配置，ID 必须为唯一正整数，非空序列号不得重复。</param>
+        /// <param name="descriptor">所有相机共用的 HALCON 标定板描述文件完整路径。</param>
+        public CalibrationSession(IEnumerable<CameraInput> cameras, string descriptor)
+        {
+            Cameras = Array.AsReadOnly(cameras.OrderBy(camera => camera.Id).ToArray());
+            if (Cameras.Count < 2 || Cameras.Any(camera => camera.Id < 1) ||
+                Cameras.Select(camera => camera.Id).Distinct().Count() != Cameras.Count)
+                throw new InvalidOperationException("请配置至少两台相机，并为每台相机指定不同的正整数 ID。");
+
+            string[] serials = Cameras.Where(camera => camera.Serial.Length != 0).Select(camera => camera.Serial).ToArray();
+            if (serials.Distinct(StringComparer.OrdinalIgnoreCase).Count() != serials.Length)
+                throw new InvalidOperationException("同一个相机序列号只能绑定一个 ID。");
+            if (!File.Exists(descriptor))
+                throw new FileNotFoundException("请选择有效的 HALCON 标定板描述文件。", descriptor);
+
+            this.descriptor = descriptor;
+            intrinsics = new HTuple[Cameras.Count];
+            sizes = new (int, int)[Cameras.Count];
+            try
+            {
+                for (int i = 0; i < Cameras.Count; i++)
+                {
+                    CameraInput camera = Cameras[i];
+                    if (!File.Exists(camera.IntrinsicPath))
+                        throw new FileNotFoundException($"相机 {camera.Id} 的内参文件不存在。", camera.IntrinsicPath);
+
+                    try
+                    {
+                        HOperatorSet.ReadCamPar(camera.IntrinsicPath, out intrinsics[i]);
+                        HTuple parameters = intrinsics[i];
+                        string model = parameters[0].S;
+                        if (!model.StartsWith("area_scan_", StringComparison.Ordinal) &&
+                            !model.StartsWith("telecentric_area_scan_", StringComparison.Ordinal))
+                            throw new InvalidOperationException($"相机 {camera.Id} 的内参模型 {model} 不是面阵相机模型。");
+
+                        // HALCON 的面阵模型将图像宽度和高度放在元组末尾，前面的模型参数数量可能不同。
+                        sizes[i] = (parameters[parameters.Length - 2].I, parameters[parameters.Length - 1].I);
+                    }
+                    catch (HOperatorException ex)
+                    {
+                        throw new InvalidOperationException($"相机 {camera.Id} 内参读取失败：{camera.IntrinsicPath}。{ex.Message}", ex);
+                    }
+                }
+
+                using (HTuple model = CreateModel())
+                    HOperatorSet.ClearCalibData(model);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 校验采集或导入图像的像素尺寸与固定内参一致。几何参数不匹配时拒绝整组数据，
+        /// 防止尺寸变化造成主点或焦距失效。
+        /// </summary>
+        /// <param name="cameraIndex">相机在按 ID 升序排列的配置中的索引，从 0 开始。</param>
+        /// <param name="image">待校验的 HALCON 图像，本方法借用图像且不负责释放。</param>
+        /// <exception cref="InvalidOperationException">尺寸与该相机的内参不一致。</exception>
+        public void ValidateImage(int cameraIndex, HImage image)
+        {
+            image.GetImageSize(out int width, out int height);
+            var expected = sizes[cameraIndex];
+            if (width != expected.Width || height != expected.Height)
+                throw new InvalidOperationException(
+                    $"相机 {Cameras[cameraIndex].Id} 的图像尺寸为 {width}×{height}，内参要求 {expected.Width}×{expected.Height}。");
+        }
+
+        /// <summary>
+        /// 在临时模型中逐组检查所有相机图像，单张失败只记录原因，继续检测本组其他相机。
+        /// 该过程用于采图、导入及切换预览，不修改会话内参也不求解外参。
+        /// </summary>
+        /// <param name="groups">待检测的图像组，编号必须唯一，检测完成前调用方不得释放图像。</param>
+        /// <returns>按图像组编号索引的检测结论，含每台相机的标定点或失败原因。</returns>
+        public Dictionary<int, GroupInspection> Inspect(IReadOnlyList<ImageGroup> groups)
+        {
+            var results = new Dictionary<int, GroupInspection>();
+            using (HTuple model = CreateModel())
+            {
+                try
+                {
+                    for (int poseIndex = 0; poseIndex < groups.Count; poseIndex++)
+                    {
+                        ImageGroup group = groups[poseIndex];
+                        var observations = new Observation[Cameras.Count];
+                        var errors = new string[Cameras.Count];
+                        for (int i = 0; i < Cameras.Count; i++)
+                        {
+                            try
+                            {
+                                FindBoard(model, i, poseIndex, group.Images[i]);
+                                observations[i] = ReadObservation(model, i, poseIndex);
+                            }
+                            catch (Exception ex) when (ex is HalconException || ex is InvalidOperationException)
+                            {
+                                errors[i] = ex.Message;
+                            }
+                        }
+                        results.Add(group.Number, new GroupInspection(observations, errors));
+                    }
+                }
+                finally
+                {
+                    HOperatorSet.ClearCalibData(model);
+                }
+            }
+            return results;
+        }
+
+        /// <summary>
+        /// 对全部相机进行一次联合标定。每组的所有图像使用同一个标定板姿态索引，
+        /// 逐图提取标定点，然后只优化相机外参和标定板位姿。求解后逐台复核内参与输入值完全一致，
+        /// 再返回可导出的位姿。检测失败时终止并报告图像组和相机。
+        /// </summary>
+        /// <param name="groups">至少一组完整图像。每组按当前配置索引排列，执行期间不得移除或释放。</param>
+        /// <returns>独立于临时模型的标定结果，由调用方负责释放。</returns>
+        public CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups)
+        {
+            if (groups.Count == 0)
+                throw new InvalidOperationException("请先采集或导入标定图像组。");
+
+            var poses = new HTuple[Cameras.Count];
+            using (HTuple model = CreateModel())
+            {
+                try
+                {
+                    for (int poseIndex = 0; poseIndex < groups.Count; poseIndex++)
+                    {
+                        ImageGroup group = groups[poseIndex];
+                        for (int cameraIndex = 0; cameraIndex < Cameras.Count; cameraIndex++)
+                        {
+                            try
+                            {
+                                FindBoard(model, cameraIndex, poseIndex, group.Images[cameraIndex]);
+                            }
+                            catch (Exception ex) when (ex is HalconException || ex is InvalidOperationException)
+                            {
+                                throw new InvalidOperationException(
+                                    $"第 {group.Number} 组，相机 {Cameras[cameraIndex].Id} 的标定板检测失败：{ex.Message}", ex);
+                            }
+                        }
+                    }
+
+                    HOperatorSet.CalibrateCameras(model, out HTuple error);
+                    using (error)
+                    {
+                        for (int i = 0; i < Cameras.Count; i++)
+                        {
+                            HOperatorSet.GetCalibData(model, "camera", i, "params", out HTuple actual);
+                            using (actual)
+                            using (HTuple unchanged = actual.TupleEqual(intrinsics[i]))
+                            {
+                                if (unchanged.I == 0)
+                                    throw new InvalidOperationException($"相机 {Cameras[i].Id} 的求解后内参与输入不一致。");
+                            }
+                            HOperatorSet.GetCalibData(model, "camera", i, "pose", out poses[i]);
+                        }
+                        return new CalibrationResult(error.D, poses);
+                    }
+                }
+                catch
+                {
+                    foreach (HTuple pose in poses)
+                        pose?.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    HOperatorSet.ClearCalibData(model);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 校验图像像素尺寸，必要时将 RGB 图像转为灰度，并提取并记录该图的标定点与板位姿。
+        /// 临时灰度图在检测后释放，原图仍供预览和保存。
+        /// </summary>
+        /// <param name="model">已配置固定内参及标定板的 HALCON 模型句柄。</param>
+        /// <param name="cameraIndex">图像所属相机的连续索引。</param>
+        /// <param name="poseIndex">同一时刻采集的所有图像共用的标定板姿态索引。</param>
+        /// <param name="image">借用的原始图像，支持单通道和 RGB 图像。</param>
+        private void FindBoard(HTuple model, int cameraIndex, int poseIndex, HImage image)
+        {
+            ValidateImage(cameraIndex, image);
+            using (var empty = new HTuple())
+            using (HImage gray = image.CountChannels() == 3 ? image.Rgb1ToGray() : null)
+                HOperatorSet.FindCalibObject(gray ?? image, model, cameraIndex, 0, poseIndex, empty, empty);
+        }
+
+        /// <summary>
+        /// 创建新的 HALCON 标定模型，显式选择索引 0 为参考相机，
+        /// 为每个索引写入固定内参，排除全部内参优化并绑定同一个标定板。
+        /// </summary>
+        /// <returns>模型句柄。调用方须先清除模型，再释放句柄元组。</returns>
+        private HTuple CreateModel()
+        {
+            HOperatorSet.CreateCalibData("calibration_object", Cameras.Count, 1, out HTuple model);
+            try
+            {
+                using (var empty = new HTuple())
+                {
+                    for (int i = 0; i < Cameras.Count; i++)
+                    {
+                        HOperatorSet.SetCalibDataCamParam(model, i, empty, intrinsics[i]);
+                        HOperatorSet.SetCalibData(model, "camera", i, "excluded_settings", "params");
+                    }
+                }
+                // HALCON 只允许把已经设置内参的相机选为参考相机。
+                HOperatorSet.SetCalibData(model, "model", "general", "reference_camera", 0);
+                HOperatorSet.SetCalibDataCalibObject(model, 0, descriptor);
+                return model;
+            }
+            catch
+            {
+                using (model)
+                    HOperatorSet.ClearCalibData(model);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 读取当前图像的标定点，并把标定板上的原点与两条长 20 毫米的坐标轴端点变换到相机坐标，
+        /// 再用固定内参把它们投影回图像。预览点不参与额外的拟合。
+        /// </summary>
+        /// <param name="model">含有该图观测记录的 HALCON 模型句柄，本方法不取得所有权。</param>
+        /// <param name="cameraIndex">记录对应的 HALCON 相机索引。</param>
+        /// <param name="poseIndex">同组图像共用的 HALCON 标定板姿态索引。</param>
+        /// <returns>已复制到托管内存的标定点和坐标轴，用于预览。</returns>
+        private Observation ReadObservation(HTuple model, int cameraIndex, int poseIndex)
+        {
+            const double axisLength = 0.02;
+            HOperatorSet.GetCalibDataObservPoints(model, cameraIndex, 0, poseIndex,
+                out HTuple rows, out HTuple columns, out HTuple indices, out HTuple boardInCamera);
+            using (rows)
+            using (columns)
+            using (indices)
+            using (boardInCamera)
+            using (var boardX = new HTuple(new[] { 0.0, axisLength, 0.0 }))
+            using (var boardY = new HTuple(new[] { 0.0, 0.0, axisLength }))
+            using (var boardZ = new HTuple(new[] { 0.0, 0.0, 0.0 }))
+            {
+                HOperatorSet.PoseToHomMat3d(boardInCamera, out HTuple matrix);
+                using (matrix)
+                {
+                    HOperatorSet.AffineTransPoint3d(matrix, boardX, boardY, boardZ, out HTuple x, out HTuple y, out HTuple z);
+                    using (x)
+                    using (y)
+                    using (z)
+                    {
+                        HOperatorSet.Project3dPoint(x, y, z, intrinsics[cameraIndex], out HTuple axisRows, out HTuple axisColumns);
+                        using (axisRows)
+                        using (axisColumns)
+                            return new Observation(rows.DArr, columns.DArr, axisRows.DArr, axisColumns.DArr);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 释放从文件加载的全部 HALCON 内参。调用前须结束使用本会话的后台任务。
+        /// </summary>
+        public void Dispose()
+        {
+            foreach (HTuple parameters in intrinsics)
+                parameters?.Dispose();
+        }
+    }
+}
