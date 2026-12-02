@@ -194,7 +194,7 @@ namespace MultiCameraCalibration
             captureButton.Text = "触发全部";
             captureButton.AutoSize = true;
             importButton.Name = "importButton";
-            importButton.Text = "导入图像组";
+            importButton.Text = "打开离线图像组";
             importButton.AutoSize = true;
 
             workspace.Name = "workspace";

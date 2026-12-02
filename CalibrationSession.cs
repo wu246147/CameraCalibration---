@@ -7,35 +7,6 @@ using HalconDotNet;
 namespace MultiCameraCalibration
 {
     /// <summary>
-    /// 表示用户给单台相机指定的固定标定配置。ID 用于分组及命名，序列号用于绑定实体设备，
-    /// 内参路径指向该相机在当前成像尺寸和光学条件下取得的 HALCON 内参文件。
-    /// </summary>
-    internal sealed class CameraInput
-    {
-        /// <summary>用户指定的正整数相机 ID，同一标定任务内唯一。</summary>
-        public readonly int Id;
-
-        /// <summary>用于连接的硬件序列号。离线导入时允许为空。</summary>
-        public readonly string Serial;
-
-        /// <summary>HALCON 内参文件的完整路径。</summary>
-        public readonly string IntrinsicPath;
-
-        /// <summary>
-        /// 保存相机身份和内参路径，供整批参数校验、设备绑定及结果导出使用。
-        /// </summary>
-        /// <param name="id">同一任务内唯一的正整数相机 ID。</param>
-        /// <param name="serial">硬件序列号，离线任务传空字符串。</param>
-        /// <param name="intrinsicPath">HALCON 内参文件完整路径。</param>
-        public CameraInput(int id, string serial, string intrinsicPath)
-        {
-            Id = id;
-            Serial = serial;
-            IntrinsicPath = intrinsicPath;
-        }
-    }
-
-    /// <summary>
     /// 保存一轮同时采集或按同名文件配对导入的图像。图像按标定配置中的相机索引排列，
     /// 由该对象统一持有和释放。访问图像期间，调用方不得并发移除或释放本组。
     /// </summary>
@@ -130,7 +101,7 @@ namespace MultiCameraCalibration
     }
 
     /// <summary>
-    /// 持有一次联合标定的误差和外参。外参数组按相机 ID 升序排列，
+    /// 持有一次联合标定的误差、外参和三维预览数据。外参数组按相机 ID 升序排列，
     /// 每个位姿把对应相机坐标中的点变换到参考相机坐标。释放后不得再导出位姿。
     /// </summary>
     internal sealed class CalibrationResult : IDisposable
@@ -141,15 +112,20 @@ namespace MultiCameraCalibration
         /// <summary>每台相机相对于参考相机的 HALCON 位姿，平移单位为米。</summary>
         public readonly HTuple[] Poses;
 
+        /// <summary>已转换到参考相机坐标系的托管三维数据，与外参使用同一相机顺序。</summary>
+        public readonly CalibrationScene Scene;
+
         /// <summary>
-        /// 接管已校验的位姿，供界面显示误差并导出外参。
+        /// 接管已校验的位姿和三维数据，供界面回顾观测并导出外参。
         /// </summary>
         /// <param name="error">联合标定的重投影均方根误差，单位为像素。</param>
         /// <param name="poses">HALCON 位姿元组，所有权转移给本结果。</param>
-        public CalibrationResult(double error, HTuple[] poses)
+        /// <param name="scene">与外参同一轮求解的三维数据，调用方传入后应保持数据稳定。</param>
+        public CalibrationResult(double error, HTuple[] poses, CalibrationScene scene)
         {
             Error = error;
             Poses = poses;
+            Scene = scene;
         }
 
         /// <summary>
@@ -299,10 +275,13 @@ namespace MultiCameraCalibration
         /// <summary>
         /// 对全部相机进行一次联合标定。每组的所有图像使用同一个标定板姿态索引，
         /// 逐图提取标定点，然后只优化相机外参和标定板位姿。求解后逐台复核内参与输入值完全一致，
-        /// 再返回可导出的位姿。检测失败时终止并报告图像组和相机。
+        /// 再读取逐相机的标定板观测并转换到参考相机坐标系。检测失败时终止并报告图像组和相机。
         /// </summary>
         /// <param name="groups">至少一组完整图像。每组按当前配置索引排列，执行期间不得移除或释放。</param>
         /// <returns>独立于临时模型的标定结果，由调用方负责释放。</returns>
+        /// <exception cref="InvalidOperationException">没有可用图像组、标定板检测失败或求解后内参发生变化。</exception>
+        /// <exception cref="HalconException">模型建立、求解或结果读取失败。</exception>
+        /// <remarks>在会话的串行后台操作中执行。返回前清除临时模型，未成功交付的外参元组一并释放。</remarks>
         public CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups)
         {
             if (groups.Count == 0)
@@ -344,7 +323,7 @@ namespace MultiCameraCalibration
                             }
                             HOperatorSet.GetCalibData(model, "camera", i, "pose", out poses[i]);
                         }
-                        return new CalibrationResult(error.D, poses);
+                        return new CalibrationResult(error.D, poses, CalibrationScene.Read(model, poses, groups));
                     }
                 }
                 catch

@@ -24,15 +24,25 @@
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Xml.Linq" />
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
     <Reference Include="halcondotnet">
       <HintPath>$(HalconManagedDll)</HintPath>
       <Private>true</Private>
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="HelixToolkit.Wpf" Version="2.26.0" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="CameraGroup.cs" />
+    <Compile Include="CameraInput.cs" />
+    <Compile Include="CameraLine1.cs" />
     <Compile Include="CalibrationSession.cs" />
+    <Compile Include="CalibrationScene.cs" />
+    <Compile Include="CalibrationSceneWindow.cs" />
     <Compile Include="CalibrationFiles.cs" />
     <Compile Include="CalibrationForm.cs">
       <SubType>Form</SubType>

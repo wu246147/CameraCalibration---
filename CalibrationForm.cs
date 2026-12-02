@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Windows.Interop;
 using HalconDotNet;
 
 namespace MultiCameraCalibration
@@ -62,7 +63,7 @@ namespace MultiCameraCalibration
             saveAllButton.Click += (sender, args) => SaveImages(true);
             calibrateButton.Click += (sender, args) => Run("正在执行固定内参联合标定…", CalibrateAsync);
             savePosesButton.Click += (sender, args) => SavePoses();
-            statusLabel.Text = "添加至少两台相机的配置，选择各自内参与共用标定板描述文件。";
+            statusLabel.Text = "配置至少两台相机的内参与共用标定板描述文件后，可直接打开离线图像组。";
             UpdateControls();
         }
 
@@ -332,11 +333,12 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 选择离线图像的根目录。后台按 ID 和文件名配对并读取文件，再逐组检测。
+        /// 选择包含各相机子目录的图像批次，在后台加载内参及描述文件、配对图像并逐组检测。
+        /// 可在 UI 线程直接从未连接状态发起，导入成功后可用图像组进入标定队列。
         /// </summary>
         private void ImportImages()
         {
-            string folder = ChooseFolder("选择包含各相机图像子目录的根目录");
+            string folder = ChooseFolder("选择包含各相机图像子目录的批次目录，例如“标定图像-…”");
             if (folder == null)
                 return;
             Run("正在配对并检测离线图像…", async () =>
@@ -536,9 +538,9 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 从检测通过的图像组取快照，后台建立正式标定模型，重新提取观测并执行固定内参求解。
-        /// 预览模型、预览特征和未通过的图像组均不传入正式模型。
+        /// 求解成功后在 UI 线程更新外参并打开三维结果对话框。关闭对话框后可继续操作标定主界面。
         /// </summary>
-        /// <returns>新的外参和误差已可查看并保存时完成的任务。</returns>
+        /// <returns>三维对话框关闭后完成的任务。后台求解失败时由界面的任务入口报告错误。</returns>
         private async Task CalibrateAsync()
         {
             ImageGroup[] accepted = imageGroups.Where(group => inspections[group.Number].IsEligible).ToArray();
@@ -546,6 +548,9 @@ namespace MultiCameraCalibration
             InvalidateResult();
             result = solved;
             statusLabel.Text = $"标定完成，使用 {accepted.Length} 组，跳过 {imageGroups.Count - accepted.Length} 组。RMS {result.Error:F4} px。";
+            var window = new CalibrationSceneWindow(session.Cameras, solved);
+            new WindowInteropHelper(window) { Owner = Handle };
+            window.ShowDialog();
         }
 
         /// <summary>

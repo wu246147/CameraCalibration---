@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -68,6 +69,9 @@ namespace MultiCameraCalibration
         /// <summary>对应设备已经启动采集，关闭时须先停止采集。</summary>
         private readonly bool[] streaming;
 
+        /// <summary>每台相机的 Line1 控制器。只在显式请求控制光源时访问设备输出参数。</summary>
+        private readonly CameraLine1[] line1Outputs;
+
         /// <summary>
         /// 为固定相机列表建立句柄和生命周期状态，不在构造时访问设备。
         /// </summary>
@@ -79,6 +83,7 @@ namespace MultiCameraCalibration
             created = new bool[cameras.Count];
             opened = new bool[cameras.Count];
             streaming = new bool[cameras.Count];
+            line1Outputs = new CameraLine1[cameras.Count];
         }
 
         /// <summary>
@@ -202,6 +207,70 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
+        /// 以配置顺序采集一轮点云验证图像。先恢复所有 Line1 为曝光同步，再逐台清缓存、软件触发和取帧。
+        /// 取完当前帧后等待指定间隔，保证下一台在这一轮的曝光及传输结束后才触发。
+        /// 任一步失败时释放已取得的图像，调用方应重新连接以清除待处理的触发。
+        /// </summary>
+        /// <param name="intervalMs">每台取帧结束至下一台触发之前的附加等待时间，单位为毫秒，须大于零。</param>
+        /// <returns>与配置索引对应的完整图像组，由调用方负责释放。</returns>
+        /// <exception cref="ArgumentOutOfRangeException">间隔不是正整数。</exception>
+        /// <exception cref="InvalidOperationException">设备配置、触发或取帧失败。</exception>
+        /// <remarks>在后台串行调用。运行期间不得同时执行其他取像、设参或关闭操作。</remarks>
+        public HImage[] CaptureSequential(int intervalMs)
+        {
+            if (intervalMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(intervalMs), "相机取像间隔须大于零。");
+
+            foreach (CameraLine1 line in line1Outputs)
+                line.UseExposureSync();
+
+            var images = new HImage[cameras.Count];
+            try
+            {
+                for (int i = 0; i < images.Length; i++)
+                {
+                    if (i > 0)
+                        WaitBetweenCameras(intervalMs);
+                    Check(i, handles[i].MV_CC_ClearImageBuffer_NET(), "清空图像缓存");
+                    Check(i, handles[i].MV_CC_TriggerSoftwareExecute_NET(), "软件触发");
+                    images[i] = ReadFrame(i);
+                }
+                return images;
+            }
+            catch
+            {
+                foreach (HImage image in images)
+                    image?.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 在取帧工作线程中等待到指定间隔已实际经过。休眠返回后复查单调时钟，
+        /// 避免系统计时粒度使短间隔出现提前触发。
+        /// </summary>
+        /// <param name="intervalMs">从进入方法起计的最短等待时间，单位为毫秒，须大于零。</param>
+        private static void WaitBetweenCameras(int intervalMs)
+        {
+            var timer = Stopwatch.StartNew();
+            long remaining;
+            while ((remaining = intervalMs - timer.ElapsedMilliseconds) > 0)
+                Thread.Sleep((int)remaining);
+        }
+
+        /// <summary>
+        /// 独立控制一台已连接相机的 Line1 常亮。供定位光源和检查激光线使用。
+        /// 从后台串行调用，运行期间同一相机组不可触发取像或关闭。
+        /// </summary>
+        /// <param name="index">相机在已连接配置中的从零开始的索引。</param>
+        /// <param name="enabled">为真时手动点亮，为假时恢复曝光同步。</param>
+        /// <exception cref="InvalidOperationException">设备无法切换 Line1 输出状态。</exception>
+        public void SetLine1(int index, bool enabled)
+        {
+            line1Outputs[index].SetManual(enabled);
+        }
+
+        /// <summary>
         /// 为每台相机准备一个软件触发任务，全部任务到达起跑点后再统一放行。
         /// 任务在设备回传图像前结束，减少线程池调度和逐台等待造成的间隔。
         /// </summary>
@@ -239,7 +308,8 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 创建设备、独占打开并配置单帧软件触发。迈德威视使用参考项目的 ChinaVision 参数，
-        /// 海康和其他标准设备优先用 GenICam 符号值配置。安装示例使用的触发模式后启动采集流。
+        /// 海康和其他标准设备优先用 GenICam 符号值配置。启动采集流后记录设备的 Line1 控制方式，
+        /// 线路设置推迟到显式控制光源时执行。
         /// </summary>
         /// <param name="index">相机在组内的连续索引。</param>
         /// <param name="device">已按序列号唯一匹配的设备描述。</param>
@@ -285,6 +355,7 @@ namespace MultiCameraCalibration
             SetExposure(index, exposure);
             Check(index, camera.MV_CC_StartGrabbing_NET(), "启动采集");
             streaming[index] = true;
+            line1Outputs[index] = new CameraLine1(camera, cameras[index], isMindVision);
         }
 
         /// <summary>
@@ -410,7 +481,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 依次停止采集、关闭设备并销毁句柄。即使个别 SDK 操作失败也尝试释放其他设备，
+        /// 依次停止采集、撤销手动 Line1 输出、关闭设备并销毁句柄。即使个别 SDK 操作失败也尝试释放其他设备，
         /// 完成后合并报告释放错误。调用前须结束所有取像、设参和连接任务。
         /// </summary>
         public void Dispose()
@@ -426,6 +497,14 @@ namespace MultiCameraCalibration
                 }
                 if (opened[i])
                 {
+                    try
+                    {
+                        line1Outputs[i]?.ReleaseManualOutput();
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        errors.Add(ex);
+                    }
                     Release(i, camera.MV_CC_CloseDevice_NET, "关闭设备", errors);
                     opened[i] = false;
                 }

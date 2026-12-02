@@ -4,6 +4,8 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MultiCameraCalibration", "MultiCameraCalibration.csproj", "{7037304C-7328-44DE-B247-A2360CD49C54}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CalibrationVerification", "CalibrationVerification\CalibrationVerification.csproj", "{E9B6005D-E573-40BD-A6EB-E419375E291F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -14,5 +16,9 @@ Global
 		{7037304C-7328-44DE-B247-A2360CD49C54}.Debug|x64.Build.0 = Debug|x64
 		{7037304C-7328-44DE-B247-A2360CD49C54}.Release|x64.ActiveCfg = Release|x64
 		{7037304C-7328-44DE-B247-A2360CD49C54}.Release|x64.Build.0 = Release|x64
+		{E9B6005D-E573-40BD-A6EB-E419375E291F}.Debug|x64.ActiveCfg = Debug|x64
+		{E9B6005D-E573-40BD-A6EB-E419375E291F}.Debug|x64.Build.0 = Debug|x64
+		{E9B6005D-E573-40BD-A6EB-E419375E291F}.Release|x64.ActiveCfg = Release|x64
+		{E9B6005D-E573-40BD-A6EB-E419375E291F}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 EndGlobal

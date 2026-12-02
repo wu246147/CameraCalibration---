@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <LightPlaneProjectDir Condition="'$(LightPlaneProjectDir)' == ''">$(MSBuildThisFileDirectory)..\..\CameraCalibration - 光平面标定</LightPlaneProjectDir>
+    <HalconManagedDll Condition="'$(HalconManagedDll)' == ''">$(HALCONROOT)\bin\dotnet35\halcondotnet.dll</HalconManagedDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="HelixToolkit.Wpf" Version="2.26.0" />
+    <Reference Include="halcondotnet">
+      <HintPath>$(HalconManagedDll)</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Compile Include="..\CameraGroup.cs" Link="CameraSdk\CameraGroup.cs" />
+    <Compile Include="..\CameraInput.cs" Link="CameraSdk\CameraInput.cs" />
+    <Compile Include="..\CameraLine1.cs" Link="CameraSdk\CameraLine1.cs" />
+    <Compile Include="$(LightPlaneProjectDir)\BaslerCamera\MVCamera.cs" Link="CameraSdk\MVCamera.cs" />
+  </ItemGroup>
+  <Target Name="CheckCalibrationDependencies" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(HalconManagedDll)')" Text="找不到 HALCON .NET 程序集，请设置 HALCONROOT 或 HalconManagedDll。" />
+    <Error Condition="!Exists('$(LightPlaneProjectDir)\BaslerCamera\MVCamera.cs')" Text="找不到光平面标定项目的相机 SDK 封装，请设置 LightPlaneProjectDir。" />
+  </Target>
+</Project>
