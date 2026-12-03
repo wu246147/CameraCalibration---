@@ -19,7 +19,7 @@ namespace CalibrationVerification
 {
     /// <summary>
     /// 管理参数组、在线相机和最近一次重建的 WPF 窗口。界面线程统一切换状态，
-    /// 读取文件、设备调用和重建在后台串行发起。窗口关闭前等待相机释放。
+    /// 读写文件、设备调用和重建在后台串行发起。窗口关闭前等待相机释放。
     /// </summary>
     public partial class VerificationWindow : Window
     {
@@ -38,6 +38,12 @@ namespace CalibrationVerification
 
         /// <summary>最近成功处理的一轮结果，按配置索引排列。清空后只显示取像配置。</summary>
         private LaserResult[] results;
+
+        /// <summary>与最近一轮重建结果对应的源图像。由窗口持有，清空结果时释放。</summary>
+        private HImage[] resultImages;
+
+        /// <summary>上次成功保存的目录，用于预选下一次的输出位置。</summary>
+        private string exportDirectory;
 
         /// <summary>后台操作占用会话时为真，避免设备和 HALCON 参数被同时释放或改写。</summary>
         private bool busy;
@@ -363,10 +369,12 @@ namespace CalibrationVerification
 
         /// <summary>
         /// 读取界面上的检测参数，取得整轮图像后在后台运行重建，并在所有相机处理完成后发布结果。
-        /// 无论重建成功或失败，均释放本轮图像。
+        /// 成功时保留对应的源图像用于导出，重建失败时释放本轮图像。须在独占的界面操作中调用。
         /// </summary>
         /// <param name="acquire">取得完整 HALCON 图像组的异步操作。它将图像所有权转交给本方法。</param>
+        /// <returns>取像、重建和界面更新结束时完成的任务。</returns>
         /// <exception cref="ArgumentException">激光线参数的格式或范围无效。</exception>
+        /// <exception cref="AggregateException">后台重建失败，包含对应相机的错误详情。</exception>
         private async Task ProcessImages(Func<Task<HImage[]>> acquire)
         {
             if (!double.TryParse(SigmaInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sigma) ||
@@ -382,12 +390,47 @@ namespace CalibrationVerification
             {
                 results = await Task.Run(() => LaserReconstruction.Run(cameras, images, sigma, low, high, minPoints));
             }
-            finally
+            catch
             {
                 foreach (HImage image in images)
                     image.Dispose();
+                throw;
             }
+            resultImages = images;
             ShowResults();
+        }
+
+        /// <summary>
+        /// 在界面线程选择输出目录，再将当前轮各相机源图像和融合点云交给后台统一保存。
+        /// 取消选择时保留当前结果，写入期间锁定界面操作，防止图像被释放或更换。
+        /// </summary>
+        /// <param name="sender">保存图片和点云按钮。</param>
+        /// <param name="e">按钮触发的路由事件。</param>
+        private async void SaveClicked(object sender, RoutedEventArgs e)
+        {
+            if (busy || resultImages == null)
+                return;
+
+            string folder;
+            using (var dialog = new Forms.FolderBrowserDialog
+            {
+                Description = "选择保存目录。各相机原图按编号追加，mulPointCloud.ply 更新为本轮融合点云。",
+                SelectedPath = Directory.Exists(exportDirectory) ? exportDirectory : string.Empty,
+                ShowNewFolderButton = true
+            })
+            {
+                if (dialog.ShowDialog() != Forms.DialogResult.OK)
+                    return;
+                folder = dialog.SelectedPath;
+            }
+
+            await RunOperation("正在保存各相机图片和融合点云…", async () =>
+            {
+                int number = await Task.Run(() => VerificationExport.Save(folder, cameras, resultImages, results));
+                exportDirectory = folder;
+                long points = results.Sum(result => (long)result.Points.Count);
+                Status.Text = $"已保存第 {number:D3} 组的 {cameras.Length} 张图片和 mulPointCloud.ply（{points:N0} 点）至 {folder}。";
+            });
         }
 
         /// <summary>
@@ -473,11 +516,18 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 清空最近一次重建的结果、预览和 Helix 点云。窗口已有的设备和标定参数仍可用于下一轮。
+        /// 清空最近一轮的显示结果并释放保留的源图像。须在界面线程调用，且没有后台任务正在借用图像。
         /// </summary>
         private void ClearResults()
         {
             results = null;
+            HImage[] images = resultImages;
+            resultImages = null;
+            if (images != null)
+            {
+                foreach (HImage image in images)
+                    image.Dispose();
+            }
             foreach (PointsVisual3D layer in CloudView.Children.OfType<PointsVisual3D>().ToArray())
                 CloudView.Children.Remove(layer);
             Legend.Children.Clear();
@@ -530,7 +580,8 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 根据参数、会话和后台操作状态刷新可用控件。连接期间锁定目录与序列号，保持设备映射固定。
+        /// 在界面线程按参数、会话和忙碌状态刷新可用控件。连接期间锁定目录与序列号，
+        /// 最近一轮重建及其源图像可用时开放保存。
         /// </summary>
         private void UpdateControls()
         {
@@ -546,6 +597,7 @@ namespace CalibrationVerification
             DisconnectButton.IsEnabled = !busy && group != null;
             CaptureButton.IsEnabled = !busy && group != null;
             OfflineButton.IsEnabled = !busy && cameras.Length != 0;
+            SaveButton.IsEnabled = !busy && resultImages != null;
             FitButton.IsEnabled = !busy && results != null && results.Any(result => result.Points.Count != 0);
         }
 

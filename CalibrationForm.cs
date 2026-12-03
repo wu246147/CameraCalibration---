@@ -10,7 +10,7 @@ using HalconDotNet;
 namespace MultiCameraCalibration
 {
     /// <summary>
-    /// 提供多相机标定的操作界面。窗体持有相机组、固定内参会话、图像组及标定结果。
+    /// 提供多相机标定的操作界面。窗体持有相机组、含起始内参的会话、图像组及标定结果。
     /// UI 事件串行提交后台操作，忙碌期间禁止修改、移除和关闭，避免任务仍在使用 HALCON 或相机句柄。
     /// </summary>
     public partial class CalibrationForm : Form
@@ -31,7 +31,7 @@ namespace MultiCameraCalibration
         private ImageGroup SelectedGroup => groupList.SelectedIndex >= 0 ? imageGroups[groupList.SelectedIndex] : null;
 
         /// <summary>
-        /// 创建表单并绑定控件事件。打开窗体不搜索或连接实体相机，允许直接配置离线标定。
+        /// 创建表单并绑定控件事件。允许直接配置离线标定，开始求解时读取用户选择的优化模式。
         /// </summary>
         public CalibrationForm()
         {
@@ -61,7 +61,8 @@ namespace MultiCameraCalibration
             clearGroupsButton.Click += (sender, args) => RemoveGroups(true);
             saveGroupButton.Click += (sender, args) => SaveImages(false);
             saveAllButton.Click += (sender, args) => SaveImages(true);
-            calibrateButton.Click += (sender, args) => Run("正在执行固定内参联合标定…", CalibrateAsync);
+            calibrateButton.Click += (sender, args) => Run(optimizeIntrinsicsCheckBox.Checked
+                ? "正在联合优化内外参…" : "正在执行固定内参标定…", CalibrateAsync);
             savePosesButton.Click += (sender, args) => SavePoses();
             statusLabel.Text = "配置至少两台相机的内参与共用标定板描述文件后，可直接打开离线图像组。";
             UpdateControls();
@@ -98,7 +99,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 按连接状态、选中项及标定队列更新按钮和编辑范围，避免图像配置与当前会话错位。
+        /// 按连接状态、选中项及标定队列更新按钮和编辑范围，并根据已经完成的求解显示可导出的内容。
         /// </summary>
         private void UpdateControls()
         {
@@ -125,10 +126,14 @@ namespace MultiCameraCalibration
             clearGroupsButton.Enabled = !busy && imageGroups.Count > 0;
             saveGroupButton.Enabled = !busy && selected;
             saveAllButton.Enabled = !busy && imageGroups.Count > 0;
+            optimizeIntrinsicsCheckBox.Enabled = !busy;
             calibrateButton.Enabled = !busy && inspections.Values.Any(inspection => inspection.IsEligible);
             savePosesButton.Enabled = !busy && result != null;
+            bool hasOptimizedIntrinsics = result?.OptimizedIntrinsics != null;
+            savePosesButton.Text = hasOptimizedIntrinsics ? "保存内外参" : "保存外参";
             string reference = session == null ? "参考相机取最小 ID" : $"参考相机 ID {session.Cameras[0].Id}";
-            resultLabel.Text = result == null ? reference : $"{reference}  ·  RMS {result.Error:F4} px";
+            string mode = hasOptimizedIntrinsics ? "内外参联调" : "固定内参";
+            resultLabel.Text = result == null ? reference : $"{reference}  ·  {mode}  ·  RMS {result.Error:F4} px";
         }
 
         /// <summary>
@@ -537,14 +542,15 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 从检测通过的图像组取快照，后台建立正式标定模型，重新提取观测并执行固定内参求解。
-        /// 求解成功后在 UI 线程更新外参并打开三维结果对话框。关闭对话框后可继续操作标定主界面。
+        /// 在 UI 线程记录本轮选项和通过检测的图像组，后台重新提取观测并按选定模式求解。
+        /// 求解成功后更新可导出的标定结果并打开三维对话框。
         /// </summary>
         /// <returns>三维对话框关闭后完成的任务。后台求解失败时由界面的任务入口报告错误。</returns>
         private async Task CalibrateAsync()
         {
             ImageGroup[] accepted = imageGroups.Where(group => inspections[group.Number].IsEligible).ToArray();
-            CalibrationResult solved = await Task.Run(() => session.Calibrate(accepted));
+            bool optimizeIntrinsics = optimizeIntrinsicsCheckBox.Checked;
+            CalibrationResult solved = await Task.Run(() => session.Calibrate(accepted, optimizeIntrinsics));
             InvalidateResult();
             result = solved;
             statusLabel.Text = $"标定完成，使用 {accepted.Length} 组，跳过 {imageGroups.Count - accepted.Length} 组。RMS {result.Error:F4} px。";
@@ -554,22 +560,25 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 选择外参输出父目录并在后台导出 HALCON 位姿和坐标方向说明。
+        /// 选择输出父目录并在后台导出最近成功求解的位姿和说明。该轮若含优化内参，则一并导出，
+        /// 因此随后修改界面上的求解选项也不会改变已完成结果的内容。
         /// </summary>
         private void SavePoses()
         {
-            string folder = ChooseFolder("选择外参文件的保存位置");
+            CalibrationResult solved = result;
+            string files = solved.OptimizedIntrinsics == null ? "外参" : "内外参";
+            string folder = ChooseFolder($"选择{files}文件的保存位置");
             if (folder == null)
                 return;
-            Run("正在保存外参…", async () =>
+            Run($"正在保存{files}…", async () =>
             {
-                string path = await Task.Run(() => CalibrationFiles.SavePoses(folder, session.Cameras, result));
-                statusLabel.Text = $"外参已保存到 {path}";
+                string path = await Task.Run(() => CalibrationFiles.SavePoses(folder, session.Cameras, solved));
+                statusLabel.Text = $"{files}已保存到 {path}";
             });
         }
 
         /// <summary>
-        /// 释放旧外参并清空结果。有效图像组变化时，下次需针对当前队列重新求解。
+        /// 释放旧的内外参并清空结果。有效图像组变化时，下次需针对当前队列重新求解。
         /// </summary>
         private void InvalidateResult()
         {

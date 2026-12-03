@@ -43,20 +43,23 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 在清除正式标定模型前提取三维数据。每次板姿态来自对应相机的独立观测，
-        /// 经该相机的联合标定外参变换到参考相机，可在同一场景对照各台相机的结果。
+        /// 联调时先用本轮内参各自重估板姿，再经外参变换到参考相机，以便在同一场景对照。
         /// </summary>
         /// <param name="model">已成功完成联合标定的有效模型，须在读取期间保持有效。</param>
         /// <param name="cameraPoses">各相机到参考相机的 HALCON 位姿，平移单位为米，与模型相机索引一致。</param>
         /// <param name="groups">按模型姿态索引排序的已采用图像组，仅用于读取组编号。</param>
+        /// <param name="optimizedIntrinsics">本轮优化内参，按模型相机索引排列。固定内参模式传入 null 以复用检测时的板姿。</param>
         /// <returns>由调用方持有的纯托管预览数据，平移和标记坐标均已转换为毫米。</returns>
-        /// <exception cref="HalconException">标记点、逐图观测或位姿矩阵读取失败。</exception>
+        /// <exception cref="HalconException">标记点、逐图观测或位姿矩阵读取失败，或用优化内参无法估计板姿。</exception>
         /// <exception cref="InvalidOperationException">模型未提供完整的标定板标记坐标。</exception>
-        /// <remarks>调用方保留模型和相机位姿的所有权。本方法释放读取过程中产生的临时元组。</remarks>
-        public static CalibrationScene Read(HTuple model, HTuple[] cameraPoses, IReadOnlyList<ImageGroup> groups)
+        /// <remarks>调用方保留模型及内外参的所有权。本方法释放读取过程中产生的临时元组。</remarks>
+        public static CalibrationScene Read(HTuple model, HTuple[] cameraPoses, IReadOnlyList<ImageGroup> groups,
+            HTuple[] optimizedIntrinsics)
         {
             var cameraTransforms = new Matrix3D[cameraPoses.Length];
             var boardTransforms = new Matrix3D[cameraPoses.Length, groups.Count];
             var groupNumbers = new int[groups.Count];
+            Point3D[] marks = ReadBoardMarks(model);
             for (int group = 0; group < groups.Count; group++)
                 groupNumbers[group] = groups[group].Number;
 
@@ -66,7 +69,11 @@ namespace MultiCameraCalibration
                 cameraTransforms[camera] = cameraInReference;
                 for (int group = 0; group < groups.Count; group++)
                 {
-                    HOperatorSet.GetCalibDataObservPose(model, camera, 0, group, out HTuple boardInCamera);
+                    HTuple boardInCamera;
+                    if (optimizedIntrinsics == null)
+                        HOperatorSet.GetCalibDataObservPose(model, camera, 0, group, out boardInCamera);
+                    else
+                        boardInCamera = EstimateBoardPose(model, camera, group, marks, optimizedIntrinsics[camera]);
                     using (boardInCamera)
                     {
                         // WPF 使用行向量，先将板坐标变换到观测相机，再变换到参考相机。
@@ -74,7 +81,54 @@ namespace MultiCameraCalibration
                     }
                 }
             }
-            return new CalibrationScene(cameraTransforms, boardTransforms, groupNumbers, ReadBoardMarks(model));
+            return new CalibrationScene(cameraTransforms, boardTransforms, groupNumbers, marks);
+        }
+
+        /// <summary>
+        /// 使用本轮优化内参和一张图的标记观测重新估计板到相机的位姿，避免在联调场景中继续使用初值对应的板姿。
+        /// 按点序号取板坐标，并根据镜头物方投影类型选择透视或远心位姿求解。
+        /// </summary>
+        /// <param name="model">含有该图标记观测的有效 HALCON 模型，调用方持有。</param>
+        /// <param name="camera">观测相机在标定模型中的索引，从 0 开始。</param>
+        /// <param name="group">图像组在标定模型中的板姿索引，从 0 开始。</param>
+        /// <param name="marks">按 HALCON 标记索引排列的板坐标，单位为毫米。</param>
+        /// <param name="parameters">该相机本轮优化的 HALCON 内参，求解期间须保持有效。</param>
+        /// <returns>以米为平移单位的 HALCON 板到相机位姿，调用方负责释放。</returns>
+        /// <exception cref="HalconException">无法读取观测或估计位姿。</exception>
+        private static HTuple EstimateBoardPose(HTuple model, int camera, int group, Point3D[] marks, HTuple parameters)
+        {
+            HOperatorSet.GetCalibDataObservPoints(model, camera, 0, group,
+                out HTuple rows, out HTuple columns, out HTuple indices, out HTuple initialPose);
+            using (rows)
+            using (columns)
+            using (indices)
+            using (initialPose)
+            {
+                var boardX = new double[indices.Length];
+                var boardY = new double[indices.Length];
+                var boardZ = new double[indices.Length];
+                for (int i = 0; i < indices.Length; i++)
+                {
+                    // x64 HALCON 可返回 64 位索引元组，逐项读取板点序号可兼容两种整数表示。
+                    Point3D mark = marks[indices[i].I];
+                    boardX[i] = mark.X / MillimetersPerMeter;
+                    boardY[i] = mark.Y / MillimetersPerMeter;
+                    boardZ[i] = mark.Z / MillimetersPerMeter;
+                }
+                using (var x = new HTuple(boardX))
+                using (var y = new HTuple(boardY))
+                using (var z = new HTuple(boardZ))
+                {
+                    string type = parameters[0].S;
+                    bool telecentric = type.StartsWith("area_scan_telecentric", StringComparison.Ordinal) ||
+                        type.StartsWith("telecentric_area_scan", StringComparison.Ordinal) ||
+                        type.Contains("_object_side_telecentric_") || type.Contains("_bilateral_telecentric_");
+                    HOperatorSet.VectorToPose(x, y, z, rows, columns, parameters,
+                        telecentric ? "telecentric" : "iterative", "error", out HTuple pose, out HTuple quality);
+                    using (quality)
+                        return pose;
+                }
+            }
         }
 
         /// <summary>

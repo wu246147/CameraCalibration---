@@ -101,8 +101,9 @@ namespace MultiCameraCalibration
     }
 
     /// <summary>
-    /// 持有一次联合标定的误差、外参和三维预览数据。外参数组按相机 ID 升序排列，
-    /// 每个位姿把对应相机坐标中的点变换到参考相机坐标。释放后不得再导出位姿。
+    /// 持有一次标定的误差、外参、三维预览数据及本轮优化得到的可选内参。
+    /// 内外参按同一个相机 ID 升序排列，每个位姿把对应相机坐标中的点变换到参考相机坐标。
+    /// 界面和导出操作按顺序借用本结果，结束后由持有者释放其中的 HALCON 元组。
     /// </summary>
     internal sealed class CalibrationResult : IDisposable
     {
@@ -112,34 +113,42 @@ namespace MultiCameraCalibration
         /// <summary>每台相机相对于参考相机的 HALCON 位姿，平移单位为米。</summary>
         public readonly HTuple[] Poses;
 
+        /// <summary>联合优化后各相机的 HALCON 内参，顺序与外参相同。固定内参模式时为 null。</summary>
+        public readonly HTuple[] OptimizedIntrinsics;
+
         /// <summary>已转换到参考相机坐标系的托管三维数据，与外参使用同一相机顺序。</summary>
         public readonly CalibrationScene Scene;
 
         /// <summary>
-        /// 接管已校验的位姿和三维数据，供界面回顾观测并导出外参。
+        /// 接管已校验的位姿、三维数据和可选内参，使导出始终使用同一轮求解的结果。
         /// </summary>
         /// <param name="error">联合标定的重投影均方根误差，单位为像素。</param>
         /// <param name="poses">HALCON 位姿元组，所有权转移给本结果。</param>
+        /// <param name="optimizedIntrinsics">联合优化返回的内参元组，与位姿一一对应，所有权转移给本结果。固定内参模式传入 null。</param>
         /// <param name="scene">与外参同一轮求解的三维数据，调用方传入后应保持数据稳定。</param>
-        public CalibrationResult(double error, HTuple[] poses, CalibrationScene scene)
+        public CalibrationResult(double error, HTuple[] poses, HTuple[] optimizedIntrinsics, CalibrationScene scene)
         {
             Error = error;
             Poses = poses;
+            OptimizedIntrinsics = optimizedIntrinsics;
             Scene = scene;
         }
 
         /// <summary>
-        /// 释放用于外参导出的 HALCON 位姿元组。调用前须结束显示和文件导出。
+        /// 释放结果持有的 HALCON 内参与位姿元组。调用前须结束显示和文件导出。
         /// </summary>
         public void Dispose()
         {
             foreach (HTuple pose in Poses)
                 pose.Dispose();
+            if (OptimizedIntrinsics != null)
+                foreach (HTuple parameters in OptimizedIntrinsics)
+                    parameters.Dispose();
         }
     }
 
     /// <summary>
-    /// 保存一组已从文件加载的固定内参和公共标定板描述路径，并按双相机 HDevelop 示例完成联合标定。
+    /// 保存从文件加载的起始内参和公共标定板描述路径，支持固定内参或优化内外参的联合标定。
     /// 用户 ID 按升序映射到 HALCON 连续索引，索引 0 恒为参考相机。实例持有 HALCON 内参元组，
     /// 调用方应串行调用并在采集、导入和求解结束后释放实例。
     /// </summary>
@@ -274,22 +283,25 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 对全部相机进行一次联合标定。每组的所有图像使用同一个标定板姿态索引，
-        /// 逐图提取标定点，然后只优化相机外参和标定板位姿。求解后逐台复核内参与输入值完全一致，
-        /// 再读取逐相机的标定板观测并转换到参考相机坐标系。检测失败时终止并报告图像组和相机。
+        /// 逐图提取标定点，然后按当轮选项优化。固定内参时逐台复核其与输入完全一致，
+        /// 联合优化时保存 HALCON 求出的内参。最后把逐相机的标定板观测转换到参考相机坐标系。
         /// </summary>
         /// <param name="groups">至少一组完整图像。每组按当前配置索引排列，执行期间不得移除或释放。</param>
+        /// <param name="optimizeIntrinsics">为真时使用输入内参作为初值共同优化内外参，为假时只优化外参与标定板位姿。</param>
         /// <returns>独立于临时模型的标定结果，由调用方负责释放。</returns>
-        /// <exception cref="InvalidOperationException">没有可用图像组、标定板检测失败或求解后内参发生变化。</exception>
+        /// <exception cref="InvalidOperationException">没有可用图像组、标定板检测失败、求解结果无效或固定的内参发生变化。</exception>
         /// <exception cref="HalconException">模型建立、求解或结果读取失败。</exception>
-        /// <remarks>在会话的串行后台操作中执行。返回前清除临时模型，未成功交付的外参元组一并释放。</remarks>
-        public CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups)
+        /// <remarks>在会话的串行后台操作中执行。返回前清除临时模型，失败时释放未交付的内外参。</remarks>
+        public CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups, bool optimizeIntrinsics = false)
         {
             if (groups.Count == 0)
                 throw new InvalidOperationException("请先采集或导入标定图像组。");
 
             var poses = new HTuple[Cameras.Count];
-            using (HTuple model = CreateModel())
+            var optimizedIntrinsics = optimizeIntrinsics ? new HTuple[Cameras.Count] : null;
+            try
             {
+                using (HTuple model = CreateModel(optimizeIntrinsics))
                 try
                 {
                     for (int poseIndex = 0; poseIndex < groups.Count; poseIndex++)
@@ -312,30 +324,43 @@ namespace MultiCameraCalibration
                     HOperatorSet.CalibrateCameras(model, out HTuple error);
                     using (error)
                     {
+                        if (double.IsNaN(error.D) || double.IsInfinity(error.D))
+                            throw new InvalidOperationException("标定未得到有效的重投影误差。");
                         for (int i = 0; i < Cameras.Count; i++)
                         {
                             HOperatorSet.GetCalibData(model, "camera", i, "params", out HTuple actual);
-                            using (actual)
-                            using (HTuple unchanged = actual.TupleEqual(intrinsics[i]))
+                            if (optimizeIntrinsics)
                             {
-                                if (unchanged.I == 0)
-                                    throw new InvalidOperationException($"相机 {Cameras[i].Id} 的求解后内参与输入不一致。");
+                                optimizedIntrinsics[i] = actual;
+                            }
+                            else
+                            {
+                                using (actual)
+                                using (HTuple unchanged = actual.TupleEqual(intrinsics[i]))
+                                {
+                                    if (unchanged.I == 0)
+                                        throw new InvalidOperationException($"相机 {Cameras[i].Id} 的求解后内参与输入不一致。");
+                                }
                             }
                             HOperatorSet.GetCalibData(model, "camera", i, "pose", out poses[i]);
                         }
-                        return new CalibrationResult(error.D, poses, CalibrationScene.Read(model, poses, groups));
+                        return new CalibrationResult(error.D, poses, optimizedIntrinsics,
+                            CalibrationScene.Read(model, poses, groups, optimizedIntrinsics));
                     }
-                }
-                catch
-                {
-                    foreach (HTuple pose in poses)
-                        pose?.Dispose();
-                    throw;
                 }
                 finally
                 {
                     HOperatorSet.ClearCalibData(model);
                 }
+            }
+            catch
+            {
+                foreach (HTuple pose in poses)
+                    pose?.Dispose();
+                if (optimizedIntrinsics != null)
+                    foreach (HTuple parameters in optimizedIntrinsics)
+                        parameters?.Dispose();
+                throw;
             }
         }
 
@@ -343,7 +368,7 @@ namespace MultiCameraCalibration
         /// 校验图像像素尺寸，必要时将 RGB 图像转为灰度，并提取并记录该图的标定点与板位姿。
         /// 临时灰度图在检测后释放，原图仍供预览和保存。
         /// </summary>
-        /// <param name="model">已配置固定内参及标定板的 HALCON 模型句柄。</param>
+        /// <param name="model">已配置起始内参及标定板的 HALCON 模型句柄。</param>
         /// <param name="cameraIndex">图像所属相机的连续索引。</param>
         /// <param name="poseIndex">同一时刻采集的所有图像共用的标定板姿态索引。</param>
         /// <param name="image">借用的原始图像，支持单通道和 RGB 图像。</param>
@@ -357,10 +382,12 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 创建新的 HALCON 标定模型，显式选择索引 0 为参考相机，
-        /// 为每个索引写入固定内参，排除全部内参优化并绑定同一个标定板。
+        /// 为每台相机保留输入文件的模型类型、写入初值，并绑定同一个标定板。
         /// </summary>
+        /// <param name="optimizeIntrinsics">默认固定所有内参。开启后固定纵向像元尺寸 Sy，为焦距与像元尺寸提供尺度基准。</param>
         /// <returns>模型句柄。调用方须先清除模型，再释放句柄元组。</returns>
-        private HTuple CreateModel()
+        /// <exception cref="HalconException">HALCON 无法建立模型、设置内参或读取描述文件。</exception>
+        private HTuple CreateModel(bool optimizeIntrinsics = false)
         {
             HOperatorSet.CreateCalibData("calibration_object", Cameras.Count, 1, out HTuple model);
             try
@@ -370,7 +397,7 @@ namespace MultiCameraCalibration
                     for (int i = 0; i < Cameras.Count; i++)
                     {
                         HOperatorSet.SetCalibDataCamParam(model, i, empty, intrinsics[i]);
-                        HOperatorSet.SetCalibData(model, "camera", i, "excluded_settings", "params");
+                        HOperatorSet.SetCalibData(model, "camera", i, "excluded_settings", optimizeIntrinsics ? "sy" : "params");
                     }
                 }
                 // HALCON 只允许把已经设置内参的相机选为参考相机。

@@ -27,6 +27,8 @@ namespace MultiCameraCalibration
         private Button clearGroupsButton;
         private Button saveGroupButton;
         private Button saveAllButton;
+        /// <summary>选择下一轮标定是否同时优化相机内参。</summary>
+        private CheckBox optimizeIntrinsicsCheckBox;
         private Button calibrateButton;
         private Button savePosesButton;
         private ListBox groupList;
@@ -76,6 +78,7 @@ namespace MultiCameraCalibration
             clearGroupsButton = new Button();
             saveGroupButton = new Button();
             saveAllButton = new Button();
+            optimizeIntrinsicsCheckBox = new CheckBox();
             calibrateButton = new Button();
             savePosesButton = new Button();
             groupList = new ListBox();
@@ -209,17 +212,19 @@ namespace MultiCameraCalibration
             groupsPanel.Dock = DockStyle.Fill;
             groupsPanel.ColumnCount = 1;
             groupsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            groupsPanel.RowCount = 5;
+            groupsPanel.RowCount = 6;
             groupsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
             groupsPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             groupsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 68F));
+            groupsPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             groupsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
             groupsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 52F));
             groupsPanel.Controls.Add(groupsLabel, 0, 0);
             groupsPanel.Controls.Add(groupList, 0, 1);
             groupsPanel.Controls.Add(groupCommands, 0, 2);
-            groupsPanel.Controls.Add(resultCommands, 0, 3);
-            groupsPanel.Controls.Add(resultLabel, 0, 4);
+            groupsPanel.Controls.Add(optimizeIntrinsicsCheckBox, 0, 3);
+            groupsPanel.Controls.Add(resultCommands, 0, 4);
+            groupsPanel.Controls.Add(resultLabel, 0, 5);
             groupsLabel.Name = "groupsLabel";
             groupsLabel.Text = "图像组及检测状态";
             groupsLabel.AutoSize = true;
@@ -242,6 +247,9 @@ namespace MultiCameraCalibration
             clearGroupsButton.Name = "clearGroupsButton";
             clearGroupsButton.Text = "移除全部";
             clearGroupsButton.AutoSize = true;
+            optimizeIntrinsicsCheckBox.Name = "optimizeIntrinsicsCheckBox";
+            optimizeIntrinsicsCheckBox.Text = "联合优化内外参";
+            optimizeIntrinsicsCheckBox.AutoSize = true;
             resultCommands.Name = "resultCommands";
             resultCommands.Dock = DockStyle.Fill;
             resultCommands.Controls.AddRange(new Control[] { calibrateButton, savePosesButton });

@@ -9,7 +9,7 @@ using HalconDotNet;
 namespace MultiCameraCalibration
 {
     /// <summary>
-    /// 按相机 ID 和同名图像管理离线标定数据，并输出 HALCON 位姿文件。
+    /// 按相机 ID 和同名图像管理离线标定数据，并输出位姿和可选的优化后内参。
     /// 文件保存先写入独立临时目录，再发布完整目录，避免把写到一半的结果当成可用数据。
     /// </summary>
     internal static class CalibrationFiles
@@ -148,17 +148,17 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 将各相机到参考相机的 HALCON 位姿保存到各自的 Cam&lt;相机 ID&gt; 子目录。
-        /// 文件名使用参考相机 ID，批次根目录中的说明记录文件相对路径、坐标变换方向和误差。
+        /// 联调结果的内参与位姿写入同一个相机目录，批次说明记录模式、文件路径、变换方向和误差。
         /// </summary>
         /// <param name="parent">用户选择的已有输出父目录。</param>
         /// <param name="cameras">按外参数组索引排列的相机配置，ID 为互不重复的正整数，首项为参考相机。</param>
-        /// <param name="result">固定内参联合标定成功后返回的结果，位姿与相机配置逐项对应。</param>
-        /// <returns>写入并发布后的完整外参批次目录路径。</returns>
-        /// <exception cref="HalconException">HALCON 无法写入位姿文件。</exception>
+        /// <param name="result">成功求解的标定结果，位姿和可选的优化内参与相机配置逐项对应。</param>
+        /// <returns>写入并发布后的完整批次目录路径。</returns>
+        /// <exception cref="HalconException">HALCON 无法写入内参或位姿文件。</exception>
         /// <exception cref="IOException">创建、写入或发布目录时发生 I/O 错误。</exception>
         /// <exception cref="UnauthorizedAccessException">输出目录缺少所需的写入权限。</exception>
         /// <exception cref="AggregateException">写入或发布失败，且清理暂存目录时也发生异常。</exception>
-        /// <remarks>所有文件先写入独立暂存目录。导出完成前，调用方须保持相机配置和结果位姿有效，且不得并发修改或释放。</remarks>
+        /// <remarks>所有文件先写入独立暂存目录。导出完成前，调用方须保持相机配置和结果有效，且不得并发修改或释放。</remarks>
         public static string SavePoses(string parent, IReadOnlyList<CameraInput> cameras, CalibrationResult result)
         {
             return WriteDirectory(parent, "相机外参", staging =>
@@ -169,6 +169,7 @@ namespace MultiCameraCalibration
                     $"参考相机 ID 为 {cameras[0].Id}。",
                     "每个位姿把对应相机坐标系中的点变换到参考相机坐标系。参考相机位姿为单位变换。",
                     "平移单位为米。旋转按 HALCON 位姿文件中的表示类型解释。",
+                    result.OptimizedIntrinsics == null ? "标定模式为固定内参。" : "标定模式为内外参联调，内参与外参应配套使用。",
                     $"重投影均方根误差为 {result.Error.ToString("G17", CultureInfo.InvariantCulture)} 像素。",
                     ""
                 };
@@ -176,13 +177,50 @@ namespace MultiCameraCalibration
                 {
                     CameraInput camera = cameras[i];
                     string cameraName = "Cam" + camera.Id.ToString(CultureInfo.InvariantCulture);
-                    Directory.CreateDirectory(Path.Combine(staging, cameraName));
+                    string cameraDirectory = Directory.CreateDirectory(Path.Combine(staging, cameraName)).FullName;
                     string relativePath = Path.Combine(cameraName, fileName);
                     HOperatorSet.WritePose(result.Poses[i], Path.Combine(staging, relativePath));
                     notes.Add($"{relativePath}    相机 ID {camera.Id}    序列号 {camera.Serial}");
+                    if (result.OptimizedIntrinsics != null)
+                    {
+                        SaveIntrinsics(cameraDirectory, result.OptimizedIntrinsics[i]);
+                        notes.Add($"{Path.Combine(cameraName, "camparam.cal")}    {Path.Combine(cameraName, "camparam.dat")}");
+                    }
                 }
                 File.WriteAllLines(Path.Combine(staging, "外参说明.txt"), notes, Encoding.UTF8);
             });
+        }
+
+        /// <summary>
+        /// 导出同一份优化后内参。保留 HALCON 原生 camparam.cal，普通面阵除法模型另写一份下游软件可读的键值文本。
+        /// 其他模型的 camparam.dat 使用 HALCON 原生格式，以完整保留模型类型及其参数。
+        /// </summary>
+        /// <param name="directory">已创建的单台相机暂存目录，写入失败由批次保存操作统一清理。</param>
+        /// <param name="parameters">HALCON 求解返回的内参元组，借用至文件写入结束，调用方负责释放。</param>
+        /// <exception cref="HalconException">HALCON 无法写入原生内参。</exception>
+        /// <exception cref="IOException">写入或复制内参文件失败。</exception>
+        /// <exception cref="UnauthorizedAccessException">输出目录缺少所需的写入权限。</exception>
+        private static void SaveIntrinsics(string directory, HTuple parameters)
+        {
+            string nativePath = Path.Combine(directory, "camparam.cal");
+            string dataPath = Path.Combine(directory, "camparam.dat");
+            HOperatorSet.WriteCamPar(parameters, nativePath);
+            if (parameters[0].S != "area_scan_division")
+            {
+                File.Copy(nativePath, dataPath);
+                return;
+            }
+
+            // 除法模型的元组从索引 1 起依次为六个光学参数和两个整数像素尺寸。
+            string[] keys = { "Focus", "Kappa", "Sx", "Sy", "Cx", "Cy", "ImageWidth", "ImageHeight" };
+            var lines = new string[keys.Length];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string value = i < 6 ? parameters[i + 1].D.ToString("G17", CultureInfo.InvariantCulture)
+                    : parameters[i + 1].I.ToString(CultureInfo.InvariantCulture);
+                lines[i] = $"{keys[i]} {value}";
+            }
+            File.WriteAllLines(dataPath, lines);
         }
 
         /// <summary>

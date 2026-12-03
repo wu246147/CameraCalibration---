@@ -146,7 +146,11 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Name="CloudTitle" Text="融合点云（mm）" Style="{StaticResource PanelTitle}" Margin="0" VerticalAlignment="Center" />
-                        <Button x:Name="FitButton" Grid.Column="1" Content="适应视图" Click="FitClicked" Margin="0" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="SaveButton" Content="保存图片和点云…" Click="SaveClicked"
+                                    ToolTip="各相机原图按同一编号追加，mulPointCloud.ply 更新为本轮融合点云。" />
+                            <Button x:Name="FitButton" Content="适应视图" Click="FitClicked" Margin="0" />
+                        </StackPanel>
                     </Grid>
                     <WrapPanel x:Name="Legend" DockPanel.Dock="Bottom" Margin="0,8,0,0" />
                     <h:HelixViewport3D x:Name="CloudView" Background="#101A25" ShowCoordinateSystem="True" ShowViewCube="True" />
