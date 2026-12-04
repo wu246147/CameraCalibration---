@@ -62,6 +62,9 @@
                 <TextBlock Grid.Row="2" Text="参考相机 ID" Style="{StaticResource FieldLabel}" />
                 <StackPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBox x:Name="ReferenceId" Width="70" TextChanged="SetupChanged" ToolTip="留空时自动查找唯一的公共参考相机。" />
+                    <CheckBox x:Name="ReadRoiOption" Content="读取 Param.xml ROI" Margin="0,0,12,0"
+                              VerticalAlignment="Center" Checked="SetupChanged" Unchecked="SetupChanged"
+                              ToolTip="加载各相机的取像窗口，连机时应用，重建时补回像素偏移。" />
                     <Button x:Name="LoadButton" Content="加载参数" Click="LoadClicked" />
                 </StackPanel>
             </Grid>
@@ -84,6 +87,7 @@
                     <Button x:Name="CaptureButton" Content="采集并融合" Click="CaptureClicked" FontWeight="SemiBold" />
                     <TextBlock Text="间隔（ms）" Style="{StaticResource FieldLabel}" ToolTip="上一台取帧完成后，到下一台触发前的等待时间。" />
                     <TextBox x:Name="IntervalInput" Text="100" Width="52" VerticalAlignment="Center" />
+                    <Button x:Name="RefinementButton" Content="激光外参微调…" Click="RefinementClicked" />
                     <Button x:Name="OfflineButton" Content="打开离线图像组…" Click="OfflineClicked"
                             ToolTip="从首台相机的 CamN 文件夹选图，其余文件夹使用相同文件名。" />
                 </StackPanel>
@@ -116,7 +120,13 @@
                             <DataGridTextColumn Header="相机" Binding="{Binding Name}" IsReadOnly="True" Width="48" />
                             <DataGridTextColumn x:Name="SerialColumn" Header="设备序列号" Binding="{Binding Serial, UpdateSourceTrigger=PropertyChanged}" Width="*" />
                             <DataGridTextColumn Header="曝光（μs）" Binding="{Binding ExposureText, UpdateSourceTrigger=PropertyChanged}" Width="80" />
-                            <DataGridTextColumn Header="标定尺寸" Binding="{Binding ImageSize}" IsReadOnly="True" Width="76" />
+                            <DataGridTextColumn Header="取像尺寸" Binding="{Binding ImageSize}" IsReadOnly="True" Width="76">
+                                <DataGridTextColumn.CellStyle>
+                                    <Style TargetType="DataGridCell">
+                                        <Setter Property="ToolTip" Value="{Binding ImageSizeHint}" />
+                                    </Style>
+                                </DataGridTextColumn.CellStyle>
+                            </DataGridTextColumn>
                         </DataGrid.Columns>
                     </DataGrid>
                     <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,0">

@@ -7,22 +7,22 @@ using HalconDotNet;
 namespace MultiCameraCalibration
 {
     /// <summary>
-    /// 保存一轮同时采集或按同名文件配对导入的图像。图像按标定配置中的相机索引排列，
-    /// 由该对象统一持有和释放。访问图像期间，调用方不得并发移除或释放本组。
+    /// 保存同一摆位采集或按同名文件配对导入的图像。图像按固定相机索引排列，缺图相机仍占用原索引，
+    /// 以空引用表示。本组负责已有图像的释放，访问图像期间调用方不得并发移除或释放本组。
     /// </summary>
     internal sealed class ImageGroup : IDisposable
     {
         /// <summary>会话内唯一的采集组编号，用于界面、错误定位和存盘。</summary>
         public readonly int Number;
 
-        /// <summary>图像引用按相机 ID 升序排列，由本组持有。</summary>
+        /// <summary>图像引用按相机 ID 升序排列，由本组持有。未取得图像的相机对应项为空。</summary>
         public readonly HImage[] Images;
 
         /// <summary>
-        /// 接管一组完整的 HALCON 图像，使图像与本组编号共同进入会话。
+        /// 接管同一摆位的 HALCON 图像，使已有图像及其相机索引与本组编号共同进入会话。
         /// </summary>
         /// <param name="number">会话内唯一的正整数图像组编号。</param>
-        /// <param name="images">每个配置索引对应一张非空图像。调用后由本组负责释放。</param>
+        /// <param name="images">与当前相机配置等长，至少有一张图。允许空项，调用后由本组释放已有图像。</param>
         public ImageGroup(int number, HImage[] images)
         {
             Number = number;
@@ -30,12 +30,12 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 释放本组所有 HALCON 图像。先结束预览、写盘或标定，再调用此方法。
+        /// 释放本组已有的 HALCON 图像，跳过缺图相机。先结束预览、写盘或标定，再调用此方法。
         /// </summary>
         public void Dispose()
         {
             foreach (HImage image in Images)
-                image.Dispose();
+                image?.Dispose();
         }
     }
 
@@ -74,29 +74,33 @@ namespace MultiCameraCalibration
     }
 
     /// <summary>
-    /// 保存一组图像逐相机的检测结论。索引与会话中的相机顺序一致，
-    /// 所有相机均找到标定板且尺寸匹配时，整组才可进入联合标定。
+    /// 保存同一摆位逐相机的检测结论。索引与会话的相机顺序一致，成功项用于预览和联合标定，
+    /// 缺图或检测失败均记录原因。至少两台相机检测成功时，本组可提供共视约束。
     /// </summary>
     internal sealed class GroupInspection
     {
         /// <summary>逐相机的预览点及坐标轴，未通过检测的相机对应项为空。</summary>
         public readonly Observation[] Observations;
 
-        /// <summary>逐相机的失败原因，检测通过的相机对应项为空。</summary>
+        /// <summary>逐相机的缺图提示或检测失败原因，检测通过的相机对应项为空。</summary>
         public readonly string[] Errors;
 
-        /// <summary>所有相机均通过检测时为真。</summary>
-        public bool IsEligible => Errors.All(error => error == null);
+        /// <summary>本组成功定位标定板的相机数，用于判断能否提供共视约束。</summary>
+        public int UsableCameraCount { get; }
+
+        /// <summary>至少两台相机均成功定位同一摆位的标定板时为真。</summary>
+        public bool IsEligible => UsableCameraCount >= 2;
 
         /// <summary>
-        /// 保存本轮逐相机的检测结果，供预览和标定队列使用。数组在传入后应保持稳定。
+        /// 保存本轮逐相机的检测结果，并从成功观测计数判断摆位能否提供共视约束。
         /// </summary>
-        /// <param name="observations">按相机索引排列的预览观测。</param>
-        /// <param name="errors">与观测一一对应的错误原因，成功项为空。</param>
+        /// <param name="observations">按相机索引排列的观测，缺图或检测失败项为空。构造后不得改动。</param>
+        /// <param name="errors">与观测逐项对应的错误原因，成功项为空。构造后不得改动。</param>
         public GroupInspection(Observation[] observations, string[] errors)
         {
             Observations = observations;
             Errors = errors;
+            UsableCameraCount = observations.Count(observation => observation != null);
         }
     }
 
@@ -225,7 +229,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 校验采集或导入图像的像素尺寸与固定内参一致。几何参数不匹配时拒绝整组数据，
+        /// 校验采集或导入图像的像素尺寸与固定内参一致。几何参数不匹配时拒绝该张图像的观测，
         /// 防止尺寸变化造成主点或焦距失效。
         /// </summary>
         /// <param name="cameraIndex">相机在按 ID 升序排列的配置中的索引，从 0 开始。</param>
@@ -241,7 +245,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 在临时模型中逐组检查所有相机图像，单张失败只记录原因，继续检测本组其他相机。
+        /// 在临时模型中逐组检查各路已有图像，缺图或单张失败均记录原因，并继续检测组内其余相机。
         /// 该过程用于采图、导入及切换预览，不修改会话内参也不求解外参。
         /// </summary>
         /// <param name="groups">待检测的图像组，编号必须唯一，检测完成前调用方不得释放图像。</param>
@@ -260,6 +264,11 @@ namespace MultiCameraCalibration
                         var errors = new string[Cameras.Count];
                         for (int i = 0; i < Cameras.Count; i++)
                         {
+                            if (group.Images[i] == null)
+                            {
+                                errors[i] = "本组无图像。";
+                                continue;
+                            }
                             try
                             {
                                 FindBoard(model, i, poseIndex, group.Images[i]);
@@ -282,20 +291,45 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 对全部相机进行一次联合标定。每组的所有图像使用同一个标定板姿态索引，
-        /// 逐图提取标定点，然后按当轮选项优化。固定内参时逐台复核其与输入完全一致，
-        /// 联合优化时保存 HALCON 求出的内参。最后把逐相机的标定板观测转换到参考相机坐标系。
+        /// 检测待用图像并启动联合标定。每组独立检查各路，至少两路观察到板时才提供共视约束。
+        /// 此入口适用于调用方尚未检测过图像的离线批次。
         /// </summary>
-        /// <param name="groups">至少一组完整图像。每组按当前配置索引排列，执行期间不得移除或释放。</param>
+        /// <param name="groups">待检测的图像组，编号唯一。每组按当前配置索引排列并允许缺图，调用期间不得释放。</param>
         /// <param name="optimizeIntrinsics">为真时使用输入内参作为初值共同优化内外参，为假时只优化外参与标定板位姿。</param>
         /// <returns>独立于临时模型的标定结果，由调用方负责释放。</returns>
-        /// <exception cref="InvalidOperationException">没有可用图像组、标定板检测失败、求解结果无效或固定的内参发生变化。</exception>
+        /// <exception cref="InvalidOperationException">没有合格摆位、共视链断开、求解结果无效或固定内参发生变化。</exception>
         /// <exception cref="HalconException">模型建立、求解或结果读取失败。</exception>
-        /// <remarks>在会话的串行后台操作中执行。返回前清除临时模型，失败时释放未交付的内外参。</remarks>
+        /// <remarks>须与同一会话的其他操作串行执行，调用期间借用图像。内部释放临时 HALCON 模型。</remarks>
         public CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups, bool optimizeIntrinsics = false)
+        {
+            return Calibrate(groups, Inspect(groups), optimizeIntrinsics);
+        }
+
+        /// <summary>
+        /// 使用已检测的观测选择摆位并预检全部配置相机的共视链。只将所选观测提取到正式 HALCON 模型，
+        /// 保留标记轮廓供二阶段优化。固定内参时逐台复核，联调时保留优化后的内参和参与求解的三维观测。
+        /// </summary>
+        /// <param name="groups">当前会话的图像组，编号唯一、顺序稳定。每组按当前配置索引排列并允许缺图。</param>
+        /// <param name="inspections">同一会话生成的逐组检测结果，按组编号索引，须覆盖全部输入组。</param>
+        /// <param name="optimizeIntrinsics">为真时联合优化内参、外参及板姿态，为假时固定输入内参。</param>
+        /// <returns>标定结果和参与求解的三维观测，由调用方负责释放结果中的 HALCON 元组。</returns>
+        /// <exception cref="InvalidOperationException">无合格摆位、共视链断开、已通过观测在正式模型中检测失败或求解结果无效。</exception>
+        /// <exception cref="HalconException">正式模型建立、求解或结果读取失败。</exception>
+        /// <remarks>在会话的串行后台操作中调用，输入组、图像和检测结果须保持有效且不得改变。返回前释放临时模型。</remarks>
+        internal CalibrationResult Calibrate(IReadOnlyList<ImageGroup> groups,
+            IReadOnlyDictionary<int, GroupInspection> inspections, bool optimizeIntrinsics)
         {
             if (groups.Count == 0)
                 throw new InvalidOperationException("请先采集或导入标定图像组。");
+
+            var accepted = groups.Where(group => inspections[group.Number].IsEligible)
+                .Select(group => (Group: group, Cameras: Enumerable.Range(0, Cameras.Count)
+                    .Where(index => inspections[group.Number].Observations[index] != null).ToArray()))
+                .ToArray();
+            if (accepted.Length == 0)
+                throw new InvalidOperationException("没有至少两台相机成功检测到标定板的摆位。");
+            int[][] observedCameras = accepted.Select(item => item.Cameras).ToArray();
+            CheckCoVisibility(observedCameras);
 
             var poses = new HTuple[Cameras.Count];
             var optimizedIntrinsics = optimizeIntrinsics ? new HTuple[Cameras.Count] : null;
@@ -304,19 +338,20 @@ namespace MultiCameraCalibration
                 using (HTuple model = CreateModel(optimizeIntrinsics))
                 try
                 {
-                    for (int poseIndex = 0; poseIndex < groups.Count; poseIndex++)
+                    for (int poseIndex = 0; poseIndex < accepted.Length; poseIndex++)
                     {
-                        ImageGroup group = groups[poseIndex];
-                        for (int cameraIndex = 0; cameraIndex < Cameras.Count; cameraIndex++)
+                        var item = accepted[poseIndex];
+                        // 姿态索引按入选摆位连续分配，各观测始终保留配置中的相机索引。
+                        foreach (int cameraIndex in item.Cameras)
                         {
                             try
                             {
-                                FindBoard(model, cameraIndex, poseIndex, group.Images[cameraIndex]);
+                                FindBoard(model, cameraIndex, poseIndex, item.Group.Images[cameraIndex]);
                             }
                             catch (Exception ex) when (ex is HalconException || ex is InvalidOperationException)
                             {
                                 throw new InvalidOperationException(
-                                    $"第 {group.Number} 组，相机 {Cameras[cameraIndex].Id} 的标定板检测失败：{ex.Message}", ex);
+                                    $"第 {item.Group.Number} 组，相机 {Cameras[cameraIndex].Id} 的正式标定检测失败：{ex.Message}", ex);
                             }
                         }
                     }
@@ -345,7 +380,8 @@ namespace MultiCameraCalibration
                             HOperatorSet.GetCalibData(model, "camera", i, "pose", out poses[i]);
                         }
                         return new CalibrationResult(error.D, poses, optimizedIntrinsics,
-                            CalibrationScene.Read(model, poses, groups, optimizedIntrinsics));
+                            CalibrationScene.Read(model, poses, accepted.Select(item => item.Group.Number).ToArray(),
+                                observedCameras, optimizedIntrinsics));
                     }
                 }
                 finally
@@ -362,6 +398,45 @@ namespace MultiCameraCalibration
                         parameters?.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>
+        /// 在几何求解前检查所有配置相机是否能由同摆位的观测串联到参考相机。
+        /// 每组的首个观察相机与组内其他相机建立双向连接，以更少的边保留该组的连通关系。
+        /// </summary>
+        /// <param name="observedCameras">每个入选摆位的成功相机索引数组。每组至少两个互异且有效的配置索引。</param>
+        /// <exception cref="InvalidOperationException">存在无法通过共视链到达参考相机的配置相机，异常列出其相机 ID。</exception>
+        private void CheckCoVisibility(IReadOnlyList<int[]> observedCameras)
+        {
+            var neighbors = Cameras.Select(camera => new List<int>()).ToArray();
+            foreach (int[] cameras in observedCameras)
+            {
+                for (int i = 1; i < cameras.Length; i++)
+                {
+                    neighbors[cameras[0]].Add(cameras[i]);
+                    neighbors[cameras[i]].Add(cameras[0]);
+                }
+            }
+
+            var reachable = new bool[Cameras.Count];
+            var pending = new Queue<int>();
+            reachable[0] = true;
+            pending.Enqueue(0);
+            while (pending.Count != 0)
+            {
+                foreach (int adjacent in neighbors[pending.Dequeue()])
+                {
+                    if (reachable[adjacent])
+                        continue;
+                    reachable[adjacent] = true;
+                    pending.Enqueue(adjacent);
+                }
+            }
+
+            int[] disconnected = Cameras.Where((camera, index) => !reachable[index]).Select(camera => camera.Id).ToArray();
+            if (disconnected.Length != 0)
+                throw new InvalidOperationException(
+                    $"共视链断开，无法连接到参考相机 {Cameras[0].Id} 的相机 ID：{string.Join("、", disconnected)}。请补采能连接这些相机的共视摆位。");
         }
 
         /// <summary>

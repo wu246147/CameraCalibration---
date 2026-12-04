@@ -163,7 +163,8 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 按当前筛选重建场景并更新右侧原点坐标，保留当前观察方向和缩放。按相机合并板边框、标记和
+        /// 按当前筛选重建场景并更新右侧原点坐标，保留当前观察方向和缩放。缺少观测的相机只显示自身位置。
+        /// 按相机合并已有观测的板边框、标记和
         /// 同轴线段，避免每个标记单独创建三维对象。仅在本窗口的 UI 线程执行。
         /// </summary>
         private void RefreshScene()
@@ -183,7 +184,10 @@ namespace MultiCameraCalibration
                 Matrix3D camera = scene.CameraTransforms[i];
                 string coordinates = $"相机 {FormatOrigin(camera)}";
                 if (selectedGroup >= 0)
-                    coordinates += $"\n标定板 {FormatOrigin(scene.BoardTransforms[i, selectedGroup])}";
+                {
+                    Matrix3D? selectedBoard = scene.BoardTransforms[i, selectedGroup];
+                    coordinates += selectedBoard.HasValue ? $"\n标定板 {FormatOrigin(selectedBoard.Value)}" : "\n本组无板观测";
+                }
                 bool visible = cameraSelectors[i].IsChecked == true;
                 cameraCoordinates[i].Text = visible ? coordinates : "";
                 cameraCoordinates[i].Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
@@ -195,7 +199,8 @@ namespace MultiCameraCalibration
                 var marks = new Point3DCollection();
                 for (int group = first; group < end; group++)
                 {
-                    Matrix3D board = scene.BoardTransforms[i, group];
+                    if (!(scene.BoardTransforms[i, group] is Matrix3D board))
+                        continue;
                     AddPoints(edges, board, boardEdges);
                     AddPoints(marks, board, scene.BoardMarks);
                     Point3D boardOrigin = board.Transform(origin);
@@ -205,8 +210,11 @@ namespace MultiCameraCalibration
                         axes[j].Add(board.Transform(axisEnds[j]));
                     }
                 }
-                view.Children.Add(new LinesVisual3D { Points = edges, Color = cameraColors[i], Thickness = 1.5 });
-                view.Children.Add(new PointsVisual3D { Points = marks, Color = cameraColors[i], Size = 2 });
+                if (marks.Count != 0)
+                {
+                    view.Children.Add(new LinesVisual3D { Points = edges, Color = cameraColors[i], Thickness = 1.5 });
+                    view.Children.Add(new PointsVisual3D { Points = marks, Color = cameraColors[i], Size = 2 });
+                }
             }
 
             Color[] axisColors = { Colors.Tomato, Colors.LimeGreen, Colors.DodgerBlue };

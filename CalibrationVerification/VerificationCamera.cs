@@ -23,8 +23,17 @@ namespace CalibrationVerification
         /// <summary>光平面到本机相机坐标的矩阵，用于检查交点是否位于本机正向视线。</summary>
         internal readonly HTuple LightToCamera;
 
+        /// <summary>本机到参考相机的 HALCON 行主序刚体矩阵，平移单位为米。</summary>
+        internal readonly HTuple CameraToReference;
+
+        /// <summary>加载时所用的原外参和光平面位姿文件路径，供报告追溯。</summary>
+        internal readonly string ExtrinsicPath, LightPath;
+
         /// <summary>读取内参时记录的标定图像宽高，单位为像素。</summary>
         internal readonly int Width, Height;
+
+        /// <summary>启用 Param.xml 时读取的取像窗口。为空时图像尺寸采用内参记录。</summary>
+        internal readonly CameraRoi Roi;
 
         /// <summary>该相机内参文件的完整路径，用于构造共享采集配置。</summary>
         internal readonly string IntrinsicPath;
@@ -38,22 +47,38 @@ namespace CalibrationVerification
         /// <summary>界面输入的手动曝光时间，以微秒为单位。空字符串表示保持设备当前曝光设置。</summary>
         public string ExposureText { get; set; } = string.Empty;
 
-        /// <summary>提供给相机列表的内参图像尺寸，单位为像素。</summary>
-        public string ImageSize => $"{Width}×{Height}";
+        /// <summary>本相机应输入的帧宽度，单位为像素。</summary>
+        internal int FrameWidth => Roi?.Width ?? Width;
+
+        /// <summary>本相机应输入的帧高度，单位为像素。</summary>
+        internal int FrameHeight => Roi?.Height ?? Height;
+
+        /// <summary>提供给相机列表和尺寸校验的预期取像尺寸，单位为像素。</summary>
+        public string ImageSize => $"{FrameWidth}×{FrameHeight}";
+
+        /// <summary>相机列表的尺寸提示。启用 ROI 时显示对应的标定像素起点。</summary>
+        public string ImageSizeHint => Roi == null ? $"标定图像 {ImageSize}" :
+            $"ROI {ImageSize}，起点 X={Roi.OffsetX}，Y={Roi.OffsetY}";
 
         /// <summary>
         /// 读取单台相机的内参、光平面位姿和多相机外参，并预先复合到参考相机的变换。
-        /// 任何文件读取或校验失败时释放本次已创建的 HALCON 元组。
+        /// 按选项读取取像 ROI。任何文件读取或校验失败时释放本次已创建的 HALCON 元组。
         /// </summary>
         /// <param name="id">从目录名解析得到的正整数相机编号。</param>
-        /// <param name="directory">包含 camparam.dat 和 LightInCam.dat 的目录。</param>
+        /// <param name="directory">包含 LightInCam.dat 和可选 Param.xml 的目录，也是配套内参缺失时的回退目录。</param>
         /// <param name="extrinsicPath">本机到共同参考相机的 HALCON 位姿文件完整路径。</param>
+        /// <param name="readRoi">为真时要求目录包含有效的 Param.xml 以读取 ROI。</param>
         /// <exception cref="IOException">文件无法读取或格式无效，错误包含相机和文件信息。</exception>
-        private VerificationCamera(int id, string directory, string extrinsicPath)
+        private VerificationCamera(int id, string directory, string extrinsicPath, bool readRoi)
         {
             Id = id;
             Name = Path.GetFileName(directory);
-            IntrinsicPath = Path.Combine(directory, "camparam.dat");
+            ExtrinsicPath = extrinsicPath;
+            LightPath = Path.Combine(directory, "LightInCam.dat");
+            string poseDirectory = Path.GetDirectoryName(extrinsicPath);
+            IntrinsicPath = new[] { Path.Combine(poseDirectory, "camparam.cal"), Path.Combine(poseDirectory, "camparam.dat"),
+                Path.Combine(directory, "camparam.cal"), Path.Combine(directory, "camparam.dat") }
+                .FirstOrDefault(File.Exists) ?? Path.Combine(directory, "camparam.dat");
             string path = IntrinsicPath;
             try
             {
@@ -67,18 +92,21 @@ namespace CalibrationVerification
                 if (Width <= 0 || Height <= 0)
                     throw new FormatException("内参中的图像宽高须为正数。");
 
-                path = Path.Combine(directory, "LightInCam.dat");
+                if (readRoi)
+                {
+                    path = Path.Combine(directory, "Param.xml");
+                    Roi = CameraRoi.Load(path);
+                }
+
+                path = LightPath;
                 LightPose = ReadPose(path);
                 HOperatorSet.PoseToHomMat3d(LightPose, out LightToCamera);
                 path = extrinsicPath;
                 using (HTuple cameraPose = ReadPose(path))
                 {
-                    HOperatorSet.PoseToHomMat3d(cameraPose, out HTuple cameraToReference);
-                    using (cameraToReference)
-                    {
-                        // 先把光平面上的点转到本机，再从本机转到参考相机。
-                        HOperatorSet.HomMat3dCompose(cameraToReference, LightToCamera, out LightToReference);
-                    }
+                    HOperatorSet.PoseToHomMat3d(cameraPose, out CameraToReference);
+                    // 先把光平面上的点转到本机，再从本机转到参考相机。
+                    HOperatorSet.HomMat3dCompose(CameraToReference, LightToCamera, out LightToReference);
                 }
             }
             catch (Exception ex)
@@ -90,14 +118,16 @@ namespace CalibrationVerification
 
         /// <summary>
         /// 按相机编号装载 CamN 目录。整组必须使用同一个参考相机。
-        /// 若没有显式指定参考 ID，从外参目录中查找所有相机共有的参考 ID。
+        /// 若没有显式指定参考 ID，从外参目录中查找所有相机共有的参考 ID。启用 ROI 时逐路校验对应的 Param.xml。
+        /// 优先读取外参目录中的配套内参，随后回退到参数目录。同一目录优先使用 camparam.cal。
         /// </summary>
         /// <param name="root">相机参数组根目录。应包含至少两个相机子目录。</param>
         /// <param name="extrinsicRoot">外参批次根目录。为空时从相机参数组读取外参。</param>
         /// <param name="reference">可选的正整数参考相机 ID。为空时要求存在唯一的公共参考 ID。</param>
+        /// <param name="readRoi">为真时从各 CamN 目录的 Param.xml 读取 ROI，默认沿用标定图像尺寸。</param>
         /// <returns>按 ID 升序排列的相机及参考 ID。调用方负责释放所有成功加载的相机。</returns>
         /// <exception cref="IOException">参数目录、文件、相机编号或公共参考关系不满足要求。</exception>
-        internal static (VerificationCamera[] Cameras, int Reference) Load(string root, string extrinsicRoot, int? reference)
+        internal static (VerificationCamera[] Cameras, int Reference) Load(string root, string extrinsicRoot, int? reference, bool readRoi = false)
         {
             var entries = new SortedDictionary<int, string>();
             foreach (string directory in Directory.EnumerateDirectories(root))
@@ -133,6 +163,8 @@ namespace CalibrationVerification
                 reference = id;
             }
 
+            if (!entries.ContainsKey(reference.Value))
+                throw new IOException($"配置中没有参考相机 Cam{reference.Value}。");
             string poseName = $"CamInCam{reference.Value.ToString(CultureInfo.InvariantCulture)}.dat";
             var cameras = new List<VerificationCamera>(entries.Count);
             try
@@ -140,7 +172,7 @@ namespace CalibrationVerification
                 foreach (var entry in entries)
                 {
                     string posePath = Path.Combine(poseDirectories[cameras.Count], poseName);
-                    cameras.Add(new VerificationCamera(entry.Key, entry.Value, posePath));
+                    cameras.Add(new VerificationCamera(entry.Key, entry.Value, posePath, readRoi));
                 }
                 return (cameras.ToArray(), reference.Value);
             }
@@ -222,6 +254,7 @@ namespace CalibrationVerification
         /// </summary>
         public void Dispose()
         {
+            CameraToReference?.Dispose();
             LightToReference?.Dispose();
             LightToCamera?.Dispose();
             LightPose?.Dispose();

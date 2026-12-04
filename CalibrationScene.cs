@@ -7,7 +7,8 @@ namespace MultiCameraCalibration
 {
     /// <summary>
     /// 保存一次联合标定的三维预览快照。相机变换和标定板观测变换均以最小 ID 的相机为参考，
-    /// 平移单位为毫米。板上的标记点保留在标定板自身坐标系中，供界面按每次观测的位姿复用。
+    /// 平移单位为毫米。只保存实际参与求解的板观测，缺失的相机与摆位组合保留为空。
+    /// 板上的标记点保留在标定板自身坐标系中，供界面按每次观测的位姿复用。
     /// 数据由标定后台线程写入，交付后只读，无需持有或释放 HALCON 句柄。
     /// </summary>
     internal sealed class CalibrationScene
@@ -17,8 +18,8 @@ namespace MultiCameraCalibration
         /// <summary>按相机 ID 升序排列的相机到参考相机的变换。首项为参考相机自身的变换。</summary>
         public readonly Matrix3D[] CameraTransforms;
 
-        /// <summary>标定板到参考相机的观测变换。第一维为相机索引，第二维对应图像组编号数组。</summary>
-        public readonly Matrix3D[,] BoardTransforms;
+        /// <summary>标定板到参考相机的观测变换，按相机和图像组索引排列。未参与该组的相机对应项为空。</summary>
+        public readonly Matrix3D?[,] BoardTransforms;
 
         /// <summary>实际入选求解的原始图像组编号，保持标定模型的姿态索引顺序。</summary>
         public readonly int[] GroupNumbers;
@@ -30,10 +31,10 @@ namespace MultiCameraCalibration
         /// 接管已转换的三维数据，使标定模型清除后仍可按相机和原图组索引查看观测。
         /// </summary>
         /// <param name="cameraTransforms">每台相机到参考相机的变换，按相机 ID 升序排列。</param>
-        /// <param name="boardTransforms">二维板姿态数组，索引依次为相机和图像组，平移单位为毫米。</param>
+        /// <param name="boardTransforms">按相机和图像组索引排列的板姿态，平移为毫米。未参与的组合为空。</param>
         /// <param name="groupNumbers">与第二维一一对应的原始图像组正整数编号。</param>
         /// <param name="boardMarks">非空的板局部标记点坐标，单位为毫米。</param>
-        private CalibrationScene(Matrix3D[] cameraTransforms, Matrix3D[,] boardTransforms, int[] groupNumbers, Point3D[] boardMarks)
+        private CalibrationScene(Matrix3D[] cameraTransforms, Matrix3D?[,] boardTransforms, int[] groupNumbers, Point3D[] boardMarks)
         {
             CameraTransforms = cameraTransforms;
             BoardTransforms = boardTransforms;
@@ -42,32 +43,30 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 在清除正式标定模型前提取三维数据。每次板姿态来自对应相机的独立观测，
+        /// 在清除正式标定模型前提取三维数据。仅针对有参与观测的相机和摆位读取独立板姿态，
         /// 联调时先用本轮内参各自重估板姿，再经外参变换到参考相机，以便在同一场景对照。
         /// </summary>
         /// <param name="model">已成功完成联合标定的有效模型，须在读取期间保持有效。</param>
         /// <param name="cameraPoses">各相机到参考相机的 HALCON 位姿，平移单位为米，与模型相机索引一致。</param>
-        /// <param name="groups">按模型姿态索引排序的已采用图像组，仅用于读取组编号。</param>
+        /// <param name="groupNumbers">按模型姿态索引排列的原始组编号，交付场景后不得修改数组。</param>
+        /// <param name="observedCameras">逐姿态列出有观测的配置相机索引，顺序与组编号一致。</param>
         /// <param name="optimizedIntrinsics">本轮优化内参，按模型相机索引排列。固定内参模式传入 null 以复用检测时的板姿。</param>
         /// <returns>由调用方持有的纯托管预览数据，平移和标记坐标均已转换为毫米。</returns>
         /// <exception cref="HalconException">标记点、逐图观测或位姿矩阵读取失败，或用优化内参无法估计板姿。</exception>
         /// <exception cref="InvalidOperationException">模型未提供完整的标定板标记坐标。</exception>
         /// <remarks>调用方保留模型及内外参的所有权。本方法释放读取过程中产生的临时元组。</remarks>
-        public static CalibrationScene Read(HTuple model, HTuple[] cameraPoses, IReadOnlyList<ImageGroup> groups,
-            HTuple[] optimizedIntrinsics)
+        public static CalibrationScene Read(HTuple model, HTuple[] cameraPoses, int[] groupNumbers,
+            IReadOnlyList<int[]> observedCameras, HTuple[] optimizedIntrinsics)
         {
             var cameraTransforms = new Matrix3D[cameraPoses.Length];
-            var boardTransforms = new Matrix3D[cameraPoses.Length, groups.Count];
-            var groupNumbers = new int[groups.Count];
+            var boardTransforms = new Matrix3D?[cameraPoses.Length, groupNumbers.Length];
             Point3D[] marks = ReadBoardMarks(model);
-            for (int group = 0; group < groups.Count; group++)
-                groupNumbers[group] = groups[group].Number;
-
             for (int camera = 0; camera < cameraPoses.Length; camera++)
+                cameraTransforms[camera] = ToMillimeterTransform(cameraPoses[camera]);
+
+            for (int group = 0; group < groupNumbers.Length; group++)
             {
-                Matrix3D cameraInReference = ToMillimeterTransform(cameraPoses[camera]);
-                cameraTransforms[camera] = cameraInReference;
-                for (int group = 0; group < groups.Count; group++)
+                foreach (int camera in observedCameras[group])
                 {
                     HTuple boardInCamera;
                     if (optimizedIntrinsics == null)
@@ -77,7 +76,7 @@ namespace MultiCameraCalibration
                     using (boardInCamera)
                     {
                         // WPF 使用行向量，先将板坐标变换到观测相机，再变换到参考相机。
-                        boardTransforms[camera, group] = ToMillimeterTransform(boardInCamera) * cameraInReference;
+                        boardTransforms[camera, group] = ToMillimeterTransform(boardInCamera) * cameraTransforms[camera];
                     }
                 }
             }

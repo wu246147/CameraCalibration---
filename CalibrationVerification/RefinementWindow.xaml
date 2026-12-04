@@ -1,0 +1,72 @@
+<Window x:Class="CalibrationVerification.RefinementWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:h="http://helix-toolkit.org/wpf"
+        Title="激光外参微调" Width="1120" Height="730" MinWidth="860" MinHeight="570"
+        WindowStartupLocation="CenterOwner" Closing="WindowClosing">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="Margin" Value="5,0,0,0" />
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="5,3" />
+        </Style>
+    </Window.Resources>
+    <DockPanel Margin="14">
+        <TextBlock DockPanel.Dock="Top" x:Name="SetupText" FontWeight="SemiBold" Margin="0,0,0,10" />
+        <StackPanel DockPanel.Dock="Top" x:Name="InputPanel">
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="90" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Text="图像批次" VerticalAlignment="Center" />
+                <TextBox Grid.Column="1" x:Name="BatchPath" TextChanged="InputChanged" Margin="0,0,0,5"
+                         ToolTip="含 group-* 子目录的批次。每组的清单注明拟合或独立留出。" />
+                <Button Grid.Column="2" x:Name="BatchButton" Content="浏览…" Click="BrowseBatch" Margin="5,0,0,5" />
+                <TextBlock Grid.Row="1" Text="圆点板描述" VerticalAlignment="Center" />
+                <TextBox Grid.Row="1" Grid.Column="1" x:Name="DescriptorPath" TextChanged="InputChanged" />
+                <Button Grid.Row="1" Grid.Column="2" Content="浏览…" Click="BrowseDescriptor" />
+            </Grid>
+            <WrapPanel Margin="0,1,0,7" VerticalAlignment="Center">
+                <TextBlock Text="在线采集组号" VerticalAlignment="Center" Margin="0,0,8,0" />
+                <TextBox x:Name="GroupNumber" Text="1" Width="56" />
+                <CheckBox x:Name="HoldoutOption" Content="此组用于留出" VerticalAlignment="Center" Margin="12,0,8,0" />
+                <Button x:Name="BoardButton" Content="采集圆点图…" Click="CaptureBoard" />
+                <Button x:Name="LaserButton" Content="采集激光图并保存…" Click="CaptureLaser" />
+                <Button x:Name="DiscardButton" Content="丢弃待配对圆点图" Click="DiscardBoard" />
+            </WrapPanel>
+            <WrapPanel Margin="0,0,0,10">
+                <Button x:Name="FitButton" Content="拟合并验证" Click="RunClicked" Margin="0" FontWeight="SemiBold" />
+                <Button x:Name="ExportButton" Content="导出候选到新目录…" Click="ExportClicked" />
+            </WrapPanel>
+        </StackPanel>
+        <TextBlock DockPanel.Dock="Bottom" x:Name="StatusText" Margin="0,8,0,0" TextWrapping="Wrap" />
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="5*" />
+                <ColumnDefinition Width="7*" />
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="ReportBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                     Margin="0,0,12,0" AutomationProperties.Name="微调验证报告" />
+            <DockPanel Grid.Column="1">
+                <ComboBox x:Name="ViewPicker" DockPanel.Dock="Top" Margin="0,0,0,6"
+                          SelectionChanged="RefreshCloud" AutomationProperties.Name="留出组和相机" />
+                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                    <CheckBox x:Name="BeforeOption" Content="原外参（橙色）" Margin="0,0,12,0" IsChecked="True"
+                              Click="RefreshCloud" />
+                    <CheckBox x:Name="AfterOption" Content="候选（蓝色）" Margin="0,0,12,0" IsChecked="True"
+                              Click="RefreshCloud" />
+                    <TextBlock Text="白框为独立板区，坐标单位 mm" />
+                </WrapPanel>
+                <h:HelixViewport3D x:Name="Cloud" Background="#101A25" ShowCoordinateSystem="True" ShowViewCube="True" />
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>

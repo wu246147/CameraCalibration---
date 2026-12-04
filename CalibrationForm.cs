@@ -355,10 +355,10 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 在独立的临时 HALCON 模型里检测新图像，保留所有完整组供用户查看，
-        /// 只有每台相机均检测通过的组会进入后续标定。异常时释放尚未进入会话的图像。
+        /// 在独立的临时 HALCON 模型里检测新图像，保留缺图或检测失败的组供用户查看。
+        /// 至少两台相机检测通过时将该组计入可用摆位。异常时释放尚未进入会话的图像。
         /// </summary>
-        /// <param name="newGroups">本轮采集或导入的完整图像组，所有权转移到此方法。</param>
+        /// <param name="newGroups">本轮采集或导入的图像组，允许缺图，所有权转移到此方法。</param>
         /// <returns>新图像已检测并显示时结束的任务。</returns>
         private async Task AddInspectedGroupsAsync(IReadOnlyList<ImageGroup> newGroups)
         {
@@ -390,7 +390,7 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 用户切换图像组或预览相机时，对当前组重新执行独立检测，更新预览及可标定状态。
-        /// 程序内部刷新列表时跳过重复事件，采集或导入已经为首次显示做过检测。
+        /// 若参加求解的相机集合变化，则撤销旧结果。程序刷新列表时会跳过重复事件。
         /// </summary>
         private void OnPreviewSelectionChanged()
         {
@@ -402,18 +402,21 @@ namespace MultiCameraCalibration
             {
                 ShowPreview();
                 GroupInspection latest = (await Task.Run(() => session.Inspect(new[] { group })))[group.Number];
-                if (inspections[group.Number].IsEligible != latest.IsEligible)
+                GroupInspection previous = inspections[group.Number];
+                if ((previous.IsEligible || latest.IsEligible) &&
+                    previous.Observations.Where((observation, index) =>
+                        (observation != null) != (latest.Observations[index] != null)).Any())
                     InvalidateResult();
                 inspections[group.Number] = latest;
                 RefreshGroupList(selectedIndex);
                 ShowPreview();
-                statusLabel.Text = latest.IsEligible ? $"第 {group.Number} 组可用于标定。" :
-                    $"第 {group.Number} 组检测未通过，可查看原因或移除本组。";
+                statusLabel.Text = latest.IsEligible ? $"第 {group.Number} 组有 {latest.UsableCameraCount} 台相机检测通过，可用于标定。" :
+                    $"第 {group.Number} 组只有 {latest.UsableCameraCount} 台相机检测通过，不参与标定。";
             });
         }
 
         /// <summary>
-        /// 根据临时检测结果重建列表文本，恢复选中的组并屏蔽控件产生的中间切换事件。
+        /// 根据逐相机的检测结果显示各组的通过数量和标定状态，恢复所选组并屏蔽中间切换事件。
         /// </summary>
         /// <param name="selectedIndex">要选中的列表索引，传入 -1 时清除选择。</param>
         private void RefreshGroupList(int selectedIndex)
@@ -425,8 +428,9 @@ namespace MultiCameraCalibration
                 groupList.Items.Clear();
                 foreach (ImageGroup group in imageGroups)
                 {
-                    string state = inspections[group.Number].IsEligible ? "可用于标定" : "检测未通过";
-                    groupList.Items.Add($"第 {group.Number:D3} 组   ·   {state}");
+                    GroupInspection inspection = inspections[group.Number];
+                    string state = inspection.IsEligible ? "可用于标定" : "不参与标定";
+                    groupList.Items.Add($"第 {group.Number:D3} 组   ·   {inspection.UsableCameraCount}/{session.Cameras.Count} 路通过   ·   {state}");
                 }
                 if (selectedIndex >= 0 && selectedIndex < imageGroups.Count)
                     groupList.SelectedIndex = selectedIndex;
@@ -439,8 +443,8 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 绘制当前相机的原始图像，并用独立检测结果叠加标定点与坐标轴。
-        /// 按图像原始宽高比留边，详情框列出同组所有相机的通过状态或失败原因。
+        /// 绘制当前相机的已有图像，并用独立检测结果叠加标定点与坐标轴。缺图时清空画面，
+        /// 详情框始终列出同组各路的检测结果，区分缺图与已有图像检测失败。
         /// 仅在 UI 线程调用，图像须由当前会话继续持有。
         /// </summary>
         private void ShowPreview()
@@ -458,14 +462,22 @@ namespace MultiCameraCalibration
                 return;
             }
 
+            GroupInspection inspection = inspections[group.Number];
+            string text = string.Join(Environment.NewLine, session.Cameras.Select((camera, i) =>
+                inspection.Observations[i] != null ? $"相机 {camera.Id}：检测通过，{inspection.Observations[i].Rows.Length} 个标定点。" :
+                $"相机 {camera.Id}：{inspection.Errors[i]}"));
+            if (inspectionDetails.Text != text)
+                inspectionDetails.Text = text;
+
             HImage image = group.Images[index];
+            if (image == null)
+                return;
             image.GetImageSize(out int width, out int height);
             double scale = Math.Max((double)width / viewport.Width, (double)height / viewport.Height);
             int extraColumns = (int)Math.Ceiling(Math.Max(0, scale * viewport.Width - width) / 2);
             int extraRows = (int)Math.Ceiling(Math.Max(0, scale * viewport.Height - height) / 2);
             window.SetPart(-extraRows, -extraColumns, height - 1 + extraRows, width - 1 + extraColumns);
             window.DispObj(image);
-            GroupInspection inspection = inspections[group.Number];
             Observation observation = inspection.Observations[index];
             if (observation != null)
             {
@@ -488,12 +500,6 @@ namespace MultiCameraCalibration
                     window.WriteString(end == 1 ? "X" : "Y");
                 }
             }
-
-            string text = string.Join(Environment.NewLine, session.Cameras.Select((camera, i) =>
-                inspection.Errors[i] == null ? $"相机 {camera.Id}：检测通过，{inspection.Observations[i].Rows.Length} 个标定点。" :
-                $"相机 {camera.Id}：{inspection.Errors[i]}"));
-            if (inspectionDetails.Text != text)
-                inspectionDetails.Text = text;
         }
 
         /// <summary>
@@ -525,7 +531,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 保存当前选中组或整个图像列表。无论检测结果如何，写盘均保留各相机的原始图像。
+        /// 保存当前选中组或整个图像列表。写盘保留已有原图，包括检测失败的图像，跳过各组的缺图相机。
         /// </summary>
         /// <param name="all">为真时保存所有图像组，其他情况只保存选中组。</param>
         private void SaveImages(bool all)
@@ -542,18 +548,19 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 在 UI 线程记录本轮选项和通过检测的图像组，后台重新提取观测并按选定模式求解。
-        /// 求解成功后更新可导出的标定结果并打开三维对话框。
+        /// 在 UI 线程记录本轮图像组和模式，由后台使用现有逐相机检测结果选择合格观测，
+        /// 核对共视关系后进入求解。成功时按实际使用的组数刷新状态并打开三维对话框。
         /// </summary>
         /// <returns>三维对话框关闭后完成的任务。后台求解失败时由界面的任务入口报告错误。</returns>
         private async Task CalibrateAsync()
         {
-            ImageGroup[] accepted = imageGroups.Where(group => inspections[group.Number].IsEligible).ToArray();
+            ImageGroup[] groups = imageGroups.ToArray();
             bool optimizeIntrinsics = optimizeIntrinsicsCheckBox.Checked;
-            CalibrationResult solved = await Task.Run(() => session.Calibrate(accepted, optimizeIntrinsics));
+            CalibrationResult solved = await Task.Run(() => session.Calibrate(groups, inspections, optimizeIntrinsics));
             InvalidateResult();
             result = solved;
-            statusLabel.Text = $"标定完成，使用 {accepted.Length} 组，跳过 {imageGroups.Count - accepted.Length} 组。RMS {result.Error:F4} px。";
+            int accepted = solved.Scene.GroupNumbers.Length;
+            statusLabel.Text = $"标定完成，使用 {accepted} 组，跳过 {groups.Length - accepted} 组。RMS {result.Error:F4} px。";
             var window = new CalibrationSceneWindow(session.Cameras, solved);
             new WindowInteropHelper(window) { Owner = Handle };
             window.ShowDialog();

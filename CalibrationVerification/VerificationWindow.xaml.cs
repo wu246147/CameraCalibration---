@@ -33,6 +33,9 @@ namespace CalibrationVerification
         /// <summary>当前生效的参数组。窗口负责释放各相机的 HALCON 参数。</summary>
         private VerificationCamera[] cameras = Array.Empty<VerificationCamera>();
 
+        /// <summary>已加载参数批次的实际参考相机编号。</summary>
+        private int referenceCameraId;
+
         /// <summary>在线采集会话。仅当整组都成功连接时存在。</summary>
         private CameraGroup group;
 
@@ -91,23 +94,23 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 修改目录或参考 ID 时清空已加载配置，防止继续使用修改前加载的标定数据。
+        /// 修改目录、参考 ID 或 ROI 选项时清空已加载配置，防止继续使用修改前的重建参数。
         /// 编辑仅允许在没有在线会话且无后台操作时进行。
         /// </summary>
-        /// <param name="sender">发生变化的设置输入框。</param>
-        /// <param name="e">输入框触发的文本变化事件。</param>
-        private void SetupChanged(object sender, TextChangedEventArgs e)
+        /// <param name="sender">发生变化的参数输入框或 ROI 复选框。</param>
+        /// <param name="e">输入文本或勾选状态变更的路由事件。</param>
+        private void SetupChanged(object sender, RoutedEventArgs e)
         {
             if (cameras.Length == 0 || group != null || busy)
                 return;
 
             ClearSetup();
-            Status.Text = "路径或参考相机已修改，请重新加载参数。";
+            Status.Text = "加载选项已修改，请重新加载参数。";
             UpdateControls();
         }
 
         /// <summary>
-        /// 后台读取并校验全组标定数据。读取成功后才替换相机列表和参考相机，
+        /// 后台读取并校验全组标定数据，勾选时一并校验各路 ROI。读取成功后才替换相机列表和参考相机，
         /// 读取失败时由操作边界显示带文件路径的错误。
         /// </summary>
         /// <param name="sender">加载参数按钮。</param>
@@ -119,6 +122,7 @@ namespace CalibrationVerification
                 string root = ParameterDirectory.Text.Trim();
                 string extrinsics = ExtrinsicDirectory.Text.Trim();
                 string referenceText = ReferenceId.Text.Trim();
+                bool readRoi = ReadRoiOption.IsChecked == true;
                 int? reference = null;
                 if (root.Length == 0)
                     throw new ArgumentException("请选择相机参数目录。");
@@ -129,13 +133,15 @@ namespace CalibrationVerification
                     reference = id;
                 }
 
-                var setup = await Task.Run(() => VerificationCamera.Load(root, extrinsics, reference));
+                var setup = await Task.Run(() => VerificationCamera.Load(root, extrinsics, reference, readRoi));
                 ClearSetup();
                 cameras = setup.Cameras;
+                referenceCameraId = setup.Reference;
                 CloudTitle.Text = $"融合点云（Cam{setup.Reference} 坐标，mm）";
                 CameraList.ItemsSource = cameras;
                 CameraList.SelectedIndex = 0;
-                Status.Text = $"已加载 {cameras.Length} 台相机的参数，参考相机为 Cam{setup.Reference}。";
+                Status.Text = $"已加载 {cameras.Length} 台相机的参数，参考相机为 Cam{setup.Reference}。" +
+                    (readRoi ? "各路取像尺寸采用 Param.xml ROI。" : string.Empty);
             });
         }
 
@@ -185,7 +191,7 @@ namespace CalibrationVerification
 
         /// <summary>
         /// 提交表格编辑后按序列号连接所有相机，配置单帧软件触发和手动曝光。
-        /// 未填曝光的设备沿用当前曝光设置。
+        /// 已加载 ROI 时在启动采集前应用该窗口，断开时由相机组恢复连接前的窗口。
         /// </summary>
         /// <param name="sender">连接全部按钮。</param>
         /// <param name="e">按钮触发的路由事件。</param>
@@ -201,7 +207,8 @@ namespace CalibrationVerification
                     throw new ArgumentException("每台相机须填写不同的设备序列号。");
 
                 IReadOnlyDictionary<int, float?> exposures = ReadExposures();
-                group = await Task.Run(() => CameraGroup.Connect(inputs, exposures));
+                group = await Task.Run(() => CameraGroup.Connect(inputs, exposures,
+                    (index, device) => cameras[index].Roi?.Apply(device, cameras[index].Name)));
                 Status.Text = $"已连接 {cameras.Length} 台相机，可以采集并融合。";
             });
         }
@@ -377,18 +384,13 @@ namespace CalibrationVerification
         /// <exception cref="AggregateException">后台重建失败，包含对应相机的错误详情。</exception>
         private async Task ProcessImages(Func<Task<HImage[]>> acquire)
         {
-            if (!double.TryParse(SigmaInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sigma) ||
-                !double.TryParse(LowInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double low) ||
-                !double.TryParse(HighInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double high) ||
-                !int.TryParse(MinPointsInput.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minPoints) ||
-                !IsFinite(sigma) || !IsFinite(low) || !IsFinite(high) || sigma <= 0 || low < 0 || high <= 0 || low > high || minPoints < 2)
-                throw new ArgumentException("请输入有效的激光参数。σ 和高阈值须大于零，低阈值在 0 到高阈值之间，最少点数至少为 2。");
-
+            var settings = ReadLaserSettings();
             ClearResults();
             HImage[] images = await acquire();
             try
             {
-                results = await Task.Run(() => LaserReconstruction.Run(cameras, images, sigma, low, high, minPoints));
+                results = await Task.Run(() => LaserReconstruction.Run(cameras, images,
+                    settings.Sigma, settings.Low, settings.High, settings.Minimum));
             }
             catch
             {
@@ -398,6 +400,90 @@ namespace CalibrationVerification
             }
             resultImages = images;
             ShowResults();
+        }
+
+        /// <summary>读取并验证激光中心线参数，确保融合与微调使用同一组算子设置。</summary>
+        /// <returns>高斯尺度、低高响应阈值和最少轮廓点数。</returns>
+        /// <exception cref="ArgumentException">参数格式无效或数值超出允许范围。</exception>
+        private (double Sigma, double Low, double High, int Minimum) ReadLaserSettings()
+        {
+            if (!double.TryParse(SigmaInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sigma) ||
+                !double.TryParse(LowInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double low) ||
+                !double.TryParse(HighInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double high) ||
+                !int.TryParse(MinPointsInput.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minimum) ||
+                !IsFinite(sigma) || !IsFinite(low) || !IsFinite(high) || sigma <= 0 || low < 0 || high <= 0 || low > high || minimum < 2)
+                throw new ArgumentException("请输入有效的激光参数。σ 和高阈值须大于零，低阈值在 0 到高阈值之间，最少点数至少为 2。");
+            return (sigma, low, high, minimum);
+        }
+
+        /// <summary>
+        /// 在当前已加载的参数和设备会话上打开微调窗口。窗口以模态运行，
+        /// 相机参数和中心线配置在处理期间由主窗口保持有效。
+        /// </summary>
+        /// <param name="sender">激光外参微调按钮。</param>
+        /// <param name="e">按钮触发的路由事件。</param>
+        private async void RefinementClicked(object sender, RoutedEventArgs e)
+        {
+            CameraList.CommitEdit(DataGridEditingUnit.Row, true);
+            await RunOperation("激光外参微调正在使用当前标定参数…", () =>
+            {
+                var window = new RefinementWindow(cameras, referenceCameraId, ReadLaserSettings(),
+                    () => group != null && cameras.All(camera => camera.Roi != null), CaptureRefinementFrame) { Owner = this };
+                window.ShowDialog();
+                Status.Text = "已退出激光外参微调。";
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// 采集当前微调阶段的整轮图像。圆点阶段在操作员已物理禁用激光后建立曝光同步基线，再普通取像。
+        /// 激光阶段复用逐台曝光。任一阶段失败后尝试恢复该基线，并断开会话清除待处理触发。
+        /// </summary>
+        /// <param name="laser">为真时逐台采集激光帧，为假时普通同步采集；调用方须在前置提示中确认现场状态。</param>
+        /// <returns>逐相机对应的整组 HALCON 图像，调用方接管释放。</returns>
+        /// <exception cref="InvalidOperationException">会话不可用、未校验 ROI 或某一阶段采集失败。</exception>
+        /// <exception cref="AggregateException">采集和曝光同步恢复或断开均出现错误。</exception>
+        private async Task<HImage[]> CaptureRefinementFrame(bool laser)
+        {
+            CameraGroup current = group;
+            if (current == null || cameras.Any(camera => camera.Roi == null))
+                throw new InvalidOperationException("在线微调需连接全部相机，并在加载时启用经设备读回核对的 Param.xml ROI。");
+            if (!int.TryParse(IntervalInput.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int interval) || interval <= 0)
+                throw new ArgumentException("相机间隔须为正整数，单位为毫秒。");
+            IReadOnlyDictionary<int, float?> exposures = ReadExposures();
+            try
+            {
+                return await Task.Run(() =>
+                {
+                    current.ApplyExposure(exposures);
+                    if (laser)
+                        return current.CaptureSequential(interval);
+
+                    // 操作员已物理禁用激光。此处撤销可能的常亮并建立曝光同步基线，曝光禁光由外部保证。
+                    for (int i = 0; i < cameras.Length; i++)
+                        current.SetLine1(i, false);
+                    return current.Capture();
+                });
+            }
+            catch (Exception error)
+            {
+                var errors = new List<Exception> { error };
+                errors.AddRange(await Task.Run(() =>
+                {
+                    var recovery = new List<Exception>();
+                    for (int i = 0; i < cameras.Length; i++)
+                    {
+                        try { current.SetLine1(i, false); }
+                        catch (Exception failure) { recovery.Add(failure); }
+                    }
+                    return recovery;
+                }));
+                try { await DisconnectAsync(); }
+                catch (Exception failure) { errors.Add(failure); }
+                if (errors.Count > 1)
+                    throw new AggregateException("采集失败，设备或光源恢复亦发生错误。", errors);
+                throw new InvalidOperationException($"采集失败，已断开相机。{error.Message}", error);
+            }
         }
 
         /// <summary>
@@ -597,6 +683,7 @@ namespace CalibrationVerification
             DisconnectButton.IsEnabled = !busy && group != null;
             CaptureButton.IsEnabled = !busy && group != null;
             OfflineButton.IsEnabled = !busy && cameras.Length != 0;
+            RefinementButton.IsEnabled = !busy && cameras.Length != 0;
             SaveButton.IsEnabled = !busy && resultImages != null;
             FitButton.IsEnabled = !busy && results != null && results.Any(result => result.Points.Count != 0);
         }

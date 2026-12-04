@@ -7,6 +7,8 @@
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <LangVersion>7.3</LangVersion>
+    <OutputPath>bin\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <LightPlaneProjectDir Condition="'$(LightPlaneProjectDir)' == ''">$(MSBuildThisFileDirectory)..\..\CameraCalibration - 光平面标定</LightPlaneProjectDir>
     <HalconManagedDll Condition="'$(HalconManagedDll)' == ''">$(HALCONROOT)\bin\dotnet35\halcondotnet.dll</HalconManagedDll>

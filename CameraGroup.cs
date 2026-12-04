@@ -72,6 +72,9 @@ namespace MultiCameraCalibration
         /// <summary>每台相机的 Line1 控制器。只在显式请求控制光源时访问设备输出参数。</summary>
         private readonly CameraLine1[] line1Outputs;
 
+        /// <summary>各相机的可选成像参数恢复操作，在停止采集后、关闭设备前执行。</summary>
+        private readonly Action[] restoreImaging;
+
         /// <summary>
         /// 为固定相机列表建立句柄和生命周期状态，不在构造时访问设备。
         /// </summary>
@@ -84,6 +87,7 @@ namespace MultiCameraCalibration
             opened = new bool[cameras.Count];
             streaming = new bool[cameras.Count];
             line1Outputs = new CameraLine1[cameras.Count];
+            restoreImaging = new Action[cameras.Count];
         }
 
         /// <summary>
@@ -137,6 +141,23 @@ namespace MultiCameraCalibration
         /// <returns>完整在线的相机组，由调用方负责关闭。</returns>
         public static CameraGroup Connect(IReadOnlyList<CameraInput> cameras, IReadOnlyDictionary<int, float?> exposures)
         {
+            return Connect(cameras, exposures, null);
+        }
+
+        /// <summary>
+        /// 按序列号并行连接整组相机，可在启动采集前应用临时成像设置。
+        /// 连接任一步失败时等待其他相机完成初始化，再统一恢复成像设置并回收设备。
+        /// </summary>
+        /// <param name="cameras">固定标定配置，各相机具有唯一的非空设备序列号。</param>
+        /// <param name="exposures">按相机 ID 索引的曝光时间，单位为微秒，空值沿用设备设置。</param>
+        /// <param name="configureImaging">可为空。接收组内索引和已打开的设备，可返回关闭前的恢复操作。
+        /// 不同设备的回调可以并行执行。回调借用设备，不得启动或关闭设备，抛出异常前须尝试恢复已修改的参数。</param>
+        /// <returns>完整在线的相机组，由调用方负责关闭。</returns>
+        /// <exception cref="InvalidOperationException">无法按序列号绑定设备。</exception>
+        /// <exception cref="AggregateException">设备初始化或回收失败，包含每台设备的具体错误。</exception>
+        public static CameraGroup Connect(IReadOnlyList<CameraInput> cameras, IReadOnlyDictionary<int, float?> exposures,
+            Func<int, MvCamera, Action> configureImaging)
+        {
             if (cameras.Any(camera => camera.Serial.Length == 0))
                 throw new InvalidOperationException("连接前请为每个相机 ID 填写设备序列号。");
 
@@ -155,7 +176,7 @@ namespace MultiCameraCalibration
             var group = new CameraGroup(cameras);
             try
             {
-                Parallel.For(0, cameras.Count, index => group.Open(index, selected[index], exposures[cameras[index].Id]));
+                Parallel.For(0, cameras.Count, index => group.Open(index, selected[index], exposures[cameras[index].Id], configureImaging));
                 return group;
             }
             catch (Exception error)
@@ -308,13 +329,15 @@ namespace MultiCameraCalibration
 
         /// <summary>
         /// 创建设备、独占打开并配置单帧软件触发。迈德威视使用参考项目的 ChinaVision 参数，
-        /// 海康和其他标准设备优先用 GenICam 符号值配置。启动采集流后记录设备的 Line1 控制方式，
+        /// 海康和其他标准设备优先用 GenICam 符号值配置。启动采集前应用可选成像设置和曝光，
+        /// 启动后记录设备的 Line1 控制方式，
         /// 线路设置推迟到显式控制光源时执行。
         /// </summary>
         /// <param name="index">相机在组内的连续索引。</param>
         /// <param name="device">已按序列号唯一匹配的设备描述。</param>
         /// <param name="exposure">手动曝光时间，单位为微秒，空值沿用设备设置。</param>
-        private void Open(int index, CameraDevice device, float? exposure)
+        /// <param name="configureImaging">可为空。用于采集前应用临时成像设置，返回的恢复操作由相机组管理。</param>
+        private void Open(int index, CameraDevice device, float? exposure, Func<int, MvCamera, Action> configureImaging)
         {
             var camera = new MvCamera();
             handles[index] = camera;
@@ -352,6 +375,7 @@ namespace MultiCameraCalibration
                         "设置软件触发源");
             }
 
+            restoreImaging[index] = configureImaging?.Invoke(index, camera);
             SetExposure(index, exposure);
             Check(index, camera.MV_CC_StartGrabbing_NET(), "启动采集");
             streaming[index] = true;
@@ -481,7 +505,8 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 依次停止采集、撤销手动 Line1 输出、关闭设备并销毁句柄。即使个别 SDK 操作失败也尝试释放其他设备，
+        /// 依次停止采集、撤销手动 Line1 输出、恢复临时成像设置、关闭设备并销毁句柄。
+        /// 即使个别 SDK 操作失败也尝试释放其他设备，
         /// 完成后合并报告释放错误。调用前须结束所有取像、设参和连接任务。
         /// </summary>
         public void Dispose()
@@ -505,6 +530,15 @@ namespace MultiCameraCalibration
                     {
                         errors.Add(ex);
                     }
+                    try
+                    {
+                        restoreImaging[i]?.Invoke();
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(ex);
+                    }
+                    restoreImaging[i] = null;
                     Release(i, camera.MV_CC_CloseDevice_NET, "关闭设备", errors);
                     opened[i] = false;
                 }

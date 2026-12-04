@@ -21,30 +21,24 @@ namespace MultiCameraCalibration
         };
 
         /// <summary>
-        /// 从各相机子目录读取离线图像。按不带扩展名的文件名严格配对，按文件名排序导入。
-        /// 任何相机存在缺失、重复或无法读取的文件时，取消本次导入并释放已读取图像。
-        /// 图像是否能用于标定由后续检测决定。
+        /// 从已配置的相机子目录读取离线图像。合并各路文件基本名并排序，同名图像进入同一摆位，
+        /// 缺图相机保留空索引。文件重名、目录歧义或已有图像读取失败时取消本次导入并释放图像。
         /// </summary>
-        /// <param name="root">包含各相机子目录的已有目录。子目录名为相机 ID 或“ID (序列号)”。</param>
+        /// <param name="root">包含至少一个配置相机图像的已有目录。子目录名为相机 ID 或“ID (序列号)”。</param>
         /// <param name="cameras">按相机 ID 升序排列的当前配置。</param>
         /// <param name="firstNumber">分配给首个导入组的正整数编号，随后依次递增。</param>
-        /// <returns>所有完整图像组。调用方接管图像的释放责任。</returns>
+        /// <returns>按基本名排序的图像组，每组至少有一张图。调用方接管图像的释放责任。</returns>
+        /// <exception cref="InvalidOperationException">批次没有匹配的图像，或相机目录、序列号及文件名有歧义。</exception>
+        /// <exception cref="IOException">目录枚举或已有图像读取失败。</exception>
+        /// <exception cref="OverflowException">分配的图像组编号超过整数范围。</exception>
         public static List<ImageGroup> LoadImages(string root, IReadOnlyList<CameraInput> cameras, int firstNumber)
         {
             string[] directories = Directory.GetDirectories(root);
             var files = cameras.Select(camera => IndexImages(directories, camera)).ToArray();
-            string[] keys = files[0].Keys.OrderBy(key => key, StringComparer.OrdinalIgnoreCase).ToArray();
+            string[] keys = files.SelectMany(index => index.Keys).Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(key => key, StringComparer.OrdinalIgnoreCase).ToArray();
             if (keys.Length == 0)
-                throw new InvalidOperationException($"相机 {cameras[0].Id} 的目录没有可读的图像文件。");
-            for (int i = 1; i < files.Length; i++)
-            {
-                string missing = keys.FirstOrDefault(key => !files[i].ContainsKey(key));
-                string extra = files[i].Keys.FirstOrDefault(key => !files[0].ContainsKey(key));
-                if (missing != null)
-                    throw new InvalidOperationException($"相机 {cameras[i].Id} 缺少名为 {missing} 的同组图像。");
-                if (extra != null)
-                    throw new InvalidOperationException($"相机 {cameras[i].Id} 的图像 {extra} 在参考相机目录没有配对。");
-            }
+                throw new InvalidOperationException("批次中没有与当前相机配置匹配的图像文件。");
 
             var groups = new List<ImageGroup>();
             try
@@ -57,7 +51,8 @@ namespace MultiCameraCalibration
                     {
                         for (int i = 0; i < cameras.Count; i++)
                         {
-                            string path = files[i][keys[k]];
+                            if (!files[i].TryGetValue(keys[k], out string path))
+                                continue;
                             try
                             {
                                 images[i] = new HImage(path);
@@ -87,12 +82,13 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 查找指定相机的唯一目录，并以不带扩展名的文件名索引图像。目录或名称有歧义时抛出异常，
-        /// 防止来自不同相机或批次的图像被错误配对。
+        /// 查找指定相机的图像目录，并以不带扩展名的文件名索引已有图像。该路目录缺失时返回空索引。
+        /// 继续检查多目录、序列号冲突和同名文件，防止来自不同相机或批次的图像被错误配对。
         /// </summary>
         /// <param name="directories">导入根目录下的一级子目录路径。</param>
         /// <param name="camera">用于匹配相机 ID 和可选硬件序列号的配置。</param>
         /// <returns>以文件基本名索引的绝对路径，大小写不影响匹配。</returns>
+        /// <exception cref="InvalidOperationException">同一 ID 对应多个目录、序列号冲突，或目录内有重名图像。</exception>
         private static Dictionary<string, string> IndexImages(string[] directories, CameraInput camera)
         {
             string id = camera.Id.ToString(CultureInfo.InvariantCulture);
@@ -101,14 +97,16 @@ namespace MultiCameraCalibration
                 string name = Path.GetFileName(path);
                 return name == id || (name.StartsWith(id + " (", StringComparison.Ordinal) && name.EndsWith(")", StringComparison.Ordinal));
             }).ToArray();
-            if (matches.Length != 1)
+            var index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (matches.Length == 0)
+                return index;
+            if (matches.Length > 1)
                 throw new InvalidOperationException($"相机 {camera.Id} 的图像目录应唯一，目录名使用“{id}”或“{id} (序列号)”。");
             string folderName = Path.GetFileName(matches[0]);
             if (folderName != id && camera.Serial.Length != 0 &&
                 !folderName.Equals($"{id} ({camera.Serial})", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"相机 {camera.Id} 的配置序列号与目录“{folderName}”不一致。");
 
-            var index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string path in Directory.GetFiles(matches[0]).Where(path => ImageExtensions.Contains(Path.GetExtension(path))))
             {
                 string key = Path.GetFileNameWithoutExtension(path);
@@ -120,24 +118,30 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 将选中组或全部图像按相机 ID 分目录保存为无损 PNG。组内各相机图像共用相同文件名，
-        /// 可从生成目录重新导入。写盘期间调用方不得释放源图像。
+        /// 将选中组或全部图像按相机 ID 分目录保存为无损 PNG。每个摆位的已有图像共用相同文件名，
+        /// 包括有图但检测未通过的观测。缺图的索引不写入占位文件，批次可直接重新导入。
         /// </summary>
         /// <param name="parent">用户选择的已有输出父目录。</param>
         /// <param name="cameras">按图像数组索引排列的相机配置。</param>
         /// <param name="groups">一组或多组待保存图像，编号应唯一。</param>
         /// <returns>新建的完整图像批次目录。</returns>
+        /// <exception cref="IOException">写入或发布批次失败。</exception>
+        /// <exception cref="HalconException">HALCON 无法写入源图像。</exception>
+        /// <remarks>调用方在保存结束前保留图像所有权，不得并发释放或改动图像。</remarks>
         public static string SaveImages(string parent, IReadOnlyList<CameraInput> cameras, IReadOnlyList<ImageGroup> groups)
         {
             return WriteDirectory(parent, "标定图像", staging =>
             {
                 for (int i = 0; i < cameras.Count; i++)
                 {
+                    ImageGroup[] available = groups.Where(group => group.Images[i] != null).ToArray();
+                    if (available.Length == 0)
+                        continue;
                     string folderName = cameras[i].Id.ToString(CultureInfo.InvariantCulture);
                     if (cameras[i].Serial.Length != 0 && cameras[i].Serial.IndexOfAny(Path.GetInvalidFileNameChars()) < 0)
                         folderName += $" ({cameras[i].Serial})";
                     string folder = Directory.CreateDirectory(Path.Combine(staging, folderName)).FullName;
-                    foreach (ImageGroup group in groups)
+                    foreach (ImageGroup group in available)
                     {
                         string name = "pose_" + group.Number.ToString("D6", CultureInfo.InvariantCulture) + ".png";
                         group.Images[i].WriteImage("png", 0, Path.Combine(folder, name));
