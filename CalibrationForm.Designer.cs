@@ -22,6 +22,8 @@ namespace MultiCameraCalibration
         private Button connectButton;
         private Button disconnectButton;
         private Button captureButton;
+        /// <summary>切换实时圆点板预览，停止时将最后显示的整轮图像加入队列。</summary>
+        private Button liveCaptureButton;
         private Button importButton;
         private Button removeGroupButton;
         private Button clearGroupsButton;
@@ -31,6 +33,12 @@ namespace MultiCameraCalibration
         private CheckBox optimizeIntrinsicsCheckBox;
         private Button calibrateButton;
         private Button savePosesButton;
+        /// <summary>主窗口的二维标定与激光微调页签，切换时各页保留已加载的数据。</summary>
+        private TabControl calibrationTabs;
+        private TabPage calibrationTab;
+        private TabPage refinementTab;
+        /// <summary>微调页签的设计时说明，运行时由实际微调界面覆盖。</summary>
+        private Label refinementLayoutHint;
         private ListBox groupList;
         private ComboBox previewCameras;
         private HWindowControl viewport;
@@ -39,12 +47,17 @@ namespace MultiCameraCalibration
         private Label statusLabel;
 
         /// <summary>
-        /// 初始化可在 WinForms 设计器中维护的表单布局、控件和默认显示文字。
-        /// 控件由窗体持有，在 UI 线程使用并随窗体释放，运行时业务事件由窗体构造函数绑定。
+        /// 初始化 WinForms 设计器可直接维护的公用相机配置、标定板描述和工作页签。微调页签的内部布局由 XAML 设计器维护，
+        /// 在 WinForms 设计器中只显示原生说明控件。窗体在 UI 线程创建、使用和释放这些控件。
         /// </summary>
         private void InitializeComponent()
         {
+            TableLayoutPanel sharedSettings = new TableLayoutPanel();
             TableLayoutPanel layout = new TableLayoutPanel();
+            calibrationTabs = new TabControl();
+            calibrationTab = new TabPage("多相机标定");
+            refinementTab = new TabPage("激光外参微调");
+            refinementLayoutHint = new Label();
             FlowLayoutPanel cameraCommands = new FlowLayoutPanel();
             TableLayoutPanel boardSettings = new TableLayoutPanel();
             Label boardLabel = new Label();
@@ -73,6 +86,7 @@ namespace MultiCameraCalibration
             connectButton = new Button();
             disconnectButton = new Button();
             captureButton = new Button();
+            liveCaptureButton = new Button();
             importButton = new Button();
             removeGroupButton = new Button();
             clearGroupsButton = new Button();
@@ -91,24 +105,32 @@ namespace MultiCameraCalibration
             ((System.ComponentModel.ISupportInitialize)cameraGrid).BeginInit();
             SuspendLayout();
 
+            sharedSettings.Name = "sharedSettings";
+            sharedSettings.Dock = DockStyle.Top;
+            sharedSettings.Height = 177;
+            sharedSettings.Padding = new Padding(12, 5, 12, 0);
+            sharedSettings.ColumnCount = 1;
+            sharedSettings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            sharedSettings.RowCount = 3;
+            sharedSettings.RowStyles.Add(new RowStyle(SizeType.Absolute, 35F));
+            sharedSettings.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            sharedSettings.RowStyles.Add(new RowStyle(SizeType.Absolute, 35F));
+            sharedSettings.Controls.Add(cameraCommands, 0, 0);
+            sharedSettings.Controls.Add(cameraGrid, 0, 1);
+            sharedSettings.Controls.Add(boardSettings, 0, 2);
+
             layout.Name = "layout";
             layout.ColumnCount = 1;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            layout.RowCount = 6;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+            layout.RowCount = 3;
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
             layout.Dock = DockStyle.Fill;
             layout.Padding = new Padding(12);
-            layout.Controls.Add(cameraCommands, 0, 0);
-            layout.Controls.Add(cameraGrid, 0, 1);
-            layout.Controls.Add(boardSettings, 0, 2);
-            layout.Controls.Add(acquisitionCommands, 0, 3);
-            layout.Controls.Add(workspace, 0, 4);
-            layout.Controls.Add(statusLabel, 0, 5);
+            layout.Controls.Add(acquisitionCommands, 0, 0);
+            layout.Controls.Add(workspace, 0, 1);
+            layout.Controls.Add(statusLabel, 0, 2);
 
             cameraCommands.Name = "cameraCommands";
             cameraCommands.Dock = DockStyle.Fill;
@@ -158,7 +180,7 @@ namespace MultiCameraCalibration
             browseIntrinsicsColumn.UseColumnTextForButtonValue = true;
             browseIntrinsicsColumn.Width = 75;
             exposureColumn.Name = "exposureColumn";
-            exposureColumn.HeaderText = "曝光（µs，可空）";
+            exposureColumn.HeaderText = "二维曝光（µs，可空）";
             exposureColumn.Width = 135;
             exposureColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
 
@@ -183,7 +205,7 @@ namespace MultiCameraCalibration
 
             acquisitionCommands.Name = "acquisitionCommands";
             acquisitionCommands.Dock = DockStyle.Fill;
-            acquisitionCommands.Controls.AddRange(new Control[] { applyButton, connectButton, disconnectButton, captureButton, importButton });
+            acquisitionCommands.Controls.AddRange(new Control[] { applyButton, connectButton, disconnectButton, captureButton, liveCaptureButton, importButton });
             applyButton.Name = "applyButton";
             applyButton.Text = "应用参数";
             applyButton.AutoSize = true;
@@ -196,6 +218,9 @@ namespace MultiCameraCalibration
             captureButton.Name = "captureButton";
             captureButton.Text = "触发全部";
             captureButton.AutoSize = true;
+            liveCaptureButton.Name = "liveCaptureButton";
+            liveCaptureButton.Text = "实时取像";
+            liveCaptureButton.AutoSize = true;
             importButton.Name = "importButton";
             importButton.Text = "打开离线图像组";
             importButton.AutoSize = true;
@@ -303,7 +328,21 @@ namespace MultiCameraCalibration
             MinimumSize = new Size(850, 660);
             StartPosition = FormStartPosition.CenterScreen;
             Text = "多相机标定";
-            Controls.Add(layout);
+            calibrationTabs.Name = "calibrationTabs";
+            calibrationTabs.Dock = DockStyle.Fill;
+            calibrationTab.Name = "calibrationTab";
+            calibrationTab.UseVisualStyleBackColor = true;
+            calibrationTab.Controls.Add(layout);
+            refinementTab.Name = "refinementTab";
+            refinementTab.UseVisualStyleBackColor = true;
+            refinementLayoutHint.Name = "refinementLayoutHint";
+            refinementLayoutHint.Dock = DockStyle.Fill;
+            refinementLayoutHint.TextAlign = ContentAlignment.MiddleCenter;
+            refinementLayoutHint.Text = "微调页控件布局和默认值在 LaserRefinement/RefinementPage.xaml 中编辑。";
+            refinementTab.Controls.Add(refinementLayoutHint);
+            calibrationTabs.TabPages.AddRange(new TabPage[] { calibrationTab, refinementTab });
+            Controls.Add(calibrationTabs);
+            Controls.Add(sharedSettings);
             ((System.ComponentModel.ISupportInitialize)cameraGrid).EndInit();
             ResumeLayout(false);
         }

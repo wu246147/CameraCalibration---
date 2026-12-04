@@ -1,11 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Windows.Forms.Integration;
 using System.Windows.Interop;
 using HalconDotNet;
+using CalibrationVerification;
+using MultiCameraCalibration.LaserRefinement;
 
 namespace MultiCameraCalibration
 {
@@ -24,18 +29,44 @@ namespace MultiCameraCalibration
         private bool refreshingSelection;
         private int nextGroupNumber = 1;
 
+        /// <summary>控制正常运行时是否提供激光外参微调入口。暂时关闭，恢复时设为真。</summary>
+        private static readonly bool LaserRefinementEnabled = false;
+
+        /// <summary>实时预览的停止信号。UI 请求停止后等待已经发出的采集完成，再释放设备或入队。</summary>
+        private CancellationTokenSource liveCancellation;
+
+        /// <summary>最后一次已发布到 UI 的完整预览轮次及当轮圆点检测，入队之前由实时预览持有。</summary>
+        private ImageGroup livePreview;
+        private GroupInspection liveInspection;
+
+        /// <summary>窗口在实时预览期间被关闭时，先停止预览，等后台退出后再次执行关闭。</summary>
+        private bool closeAfterLive;
+
+        /// <summary>首次进入微调页签时创建的 WPF 控件，窗体关闭时释放。设计时保持为空。</summary>
+        private RefinementPage refinementPage;
+
+        /// <summary>微调页借用了已连接的二维相机。微调断开后恢复原连接，主窗口关闭时直接释放设备。</summary>
+        private bool reconnectAfterRefinement;
+
+        /// <summary>微调页持有相机或正在交接原二维连接时为真。</summary>
+        private bool RefinementOwnsCameras => reconnectAfterRefinement || refinementPage?.HasConnection == true;
+
         /// <summary>已有设备或图像时，保持图像和设备对相机 ID 及内参的绑定。</summary>
-        private bool ConfigurationLocked => cameraGroup != null || imageGroups.Count > 0;
+        private bool ConfigurationLocked => cameraGroup != null || imageGroups.Count > 0 || RefinementOwnsCameras;
 
         /// <summary>当前图像组，未选中时为空。</summary>
         private ImageGroup SelectedGroup => groupList.SelectedIndex >= 0 ? imageGroups[groupList.SelectedIndex] : null;
 
         /// <summary>
-        /// 创建表单并绑定控件事件。允许直接配置离线标定，开始求解时读取用户选择的优化模式。
+        /// 创建可由 WinForms 设计器加载的表单。正常运行时绑定二维标定和采集入口，按开关加载微调页签入口。
+        /// 设计器保留两页，便于继续编辑布局。
         /// </summary>
         public CalibrationForm()
         {
             InitializeComponent();
+            if (LicenseManager.UsageMode == LicenseUsageMode.Designtime)
+                return;
+
             discoverButton.Click += (sender, args) => Run("正在搜索相机…", DiscoverAsync);
             addCameraButton.Click += (sender, args) => AddCamera();
             removeCameraButton.Click += (sender, args) => RemoveCamera();
@@ -47,11 +78,12 @@ namespace MultiCameraCalibration
                     InvalidateConfiguration();
             };
             cameraGrid.SelectionChanged += (sender, args) => UpdateControls();
-            descriptorPath.TextChanged += (sender, args) => InvalidateConfiguration();
+            descriptorPath.TextChanged += (sender, args) => OnSharedDescriptorChanged();
             applyButton.Click += (sender, args) => Run("正在应用参数…", ApplyAsync);
             connectButton.Click += (sender, args) => Run("正在连接全部相机…", ConnectAsync);
             disconnectButton.Click += (sender, args) => Run("正在断开相机…", DisconnectAsync);
             captureButton.Click += (sender, args) => Run("正在触发全部相机并检测标定板…", CaptureAsync);
+            liveCaptureButton.Click += (sender, args) => ToggleLiveCapture();
             importButton.Click += (sender, args) => ImportImages();
             groupList.SelectedIndexChanged += (sender, args) => OnPreviewSelectionChanged();
             previewCameras.SelectedIndexChanged += (sender, args) => OnPreviewSelectionChanged();
@@ -64,13 +96,23 @@ namespace MultiCameraCalibration
             calibrateButton.Click += (sender, args) => Run(optimizeIntrinsicsCheckBox.Checked
                 ? "正在联合优化内外参…" : "正在执行固定内参标定…", CalibrateAsync);
             savePosesButton.Click += (sender, args) => SavePoses();
+            if (LaserRefinementEnabled)
+            {
+                calibrationTabs.Selecting += SelectCalibrationTab;
+                calibrationTabs.Selected += ActivateCalibrationTab;
+            }
+            else
+            {
+                calibrationTabs.TabPages.Remove(refinementTab);
+                refinementTab.Dispose();
+            }
             statusLabel.Text = "配置至少两台相机的内参与共用标定板描述文件后，可直接打开离线图像组。";
             UpdateControls();
         }
 
         /// <summary>
         /// 从界面提交一项操作，暂时限制可能冲突的编辑和操作。后台结果回到 UI 线程更新，
-        /// 出错时显示操作错误和各设备的具体原因。
+        /// 出错时显示操作错误和各设备的具体原因。实时取像结束后恢复挂起的窗体关闭请求。
         /// </summary>
         /// <param name="progress">执行期间显示在状态栏的文字。</param>
         /// <param name="work">在 UI 线程发起的异步操作，阻塞的相机及文件工作由其交给后台。</param>
@@ -95,33 +137,45 @@ namespace MultiCameraCalibration
             {
                 busy = false;
                 UpdateControls();
+                if (closeAfterLive)
+                {
+                    closeAfterLive = false;
+                    BeginInvoke(new Action(Close));
+                }
             }
         }
 
         /// <summary>
-        /// 按连接状态、选中项及标定队列更新按钮和编辑范围，并根据已经完成的求解显示可导出的内容。
+        /// 更新公用参数和二维标定控件的可用性。两页后台操作互斥，实时取像仍可切换预览相机和请求停止。
         /// </summary>
         private void UpdateControls()
         {
-            bool editSetup = !busy && !ConfigurationLocked;
+            bool refinementBusy = refinementPage?.IsBusy == true;
+            bool editSetup = !busy && !refinementBusy && !ConfigurationLocked;
+            bool editDescriptor = !busy && !refinementBusy && cameraGroup == null && imageGroups.Count == 0;
             bool selected = groupList.SelectedIndex >= 0;
-            cameraGrid.Enabled = !busy;
+            bool live = liveCancellation != null;
+            cameraGrid.Enabled = !busy && !refinementBusy;
             cameraIdColumn.ReadOnly = !editSetup;
             serialColumn.ReadOnly = !editSetup;
             intrinsicColumn.ReadOnly = !editSetup;
-            descriptorPath.ReadOnly = !editSetup;
-            browseDescriptorButton.Enabled = editSetup;
+            descriptorPath.ReadOnly = !editDescriptor;
+            browseDescriptorButton.Enabled = editDescriptor;
             discoverButton.Enabled = editSetup;
             foundDevices.Enabled = editSetup;
             addCameraButton.Enabled = editSetup;
             removeCameraButton.Enabled = editSetup && cameraGrid.CurrentRow != null;
             applyButton.Enabled = !busy;
-            connectButton.Enabled = !busy && cameraGroup == null;
+            connectButton.Enabled = !busy && cameraGroup == null && !RefinementOwnsCameras;
             disconnectButton.Enabled = !busy && cameraGroup != null;
             captureButton.Enabled = !busy && cameraGroup != null;
+            liveCaptureButton.Enabled = live ? !liveCancellation.IsCancellationRequested : !busy && cameraGroup != null;
+            liveCaptureButton.Text = "实时取像";
+            if (live)
+                liveCaptureButton.Text = liveCancellation.IsCancellationRequested ? "正在停止…" : "停止实时取像";
             importButton.Enabled = !busy;
             groupList.Enabled = !busy;
-            previewCameras.Enabled = !busy && selected;
+            previewCameras.Enabled = (live && !liveCancellation.IsCancellationRequested) || (!busy && selected);
             removeGroupButton.Enabled = !busy && selected;
             clearGroupsButton.Enabled = !busy && imageGroups.Count > 0;
             saveGroupButton.Enabled = !busy && selected;
@@ -134,6 +188,15 @@ namespace MultiCameraCalibration
             string reference = session == null ? "参考相机取最小 ID" : $"参考相机 ID {session.Cameras[0].Id}";
             string mode = hasOptimizedIntrinsics ? "内外参联调" : "固定内参";
             resultLabel.Text = result == null ? reference : $"{reference}  ·  {mode}  ·  RMS {result.Error:F4} px";
+            if (refinementPage != null)
+                refinementPage.IsEnabled = !busy;
+        }
+
+        /// <summary>在公用描述文件改变后使两页的检测与计算状态失效，保留微调的工作列表。</summary>
+        private void OnSharedDescriptorChanged()
+        {
+            InvalidateConfiguration();
+            refinementPage?.SharedDescriptorChanged();
         }
 
         /// <summary>
@@ -317,10 +380,19 @@ namespace MultiCameraCalibration
         /// <returns>本轮图像已检测并显示，或取像故障已清理后结束的任务。</returns>
         private async Task CaptureAsync()
         {
-            HImage[] images;
+            HImage[] images = await CaptureBoardImagesAsync();
+            await AddInspectedGroupsAsync(new[] { new ImageGroup(nextGroupNumber, images) });
+        }
+
+        /// <summary>后台执行一轮全相机软件触发。取像失败时关闭会话，清除可能残留的触发和帧。</summary>
+        /// <returns>按配置顺序排列的整组 HALCON 图像，调用方接管释放责任。</returns>
+        /// <exception cref="InvalidOperationException">取像失败，并已断开相机组。</exception>
+        /// <exception cref="AggregateException">取像及连接释放均出现错误。</exception>
+        private async Task<HImage[]> CaptureBoardImagesAsync()
+        {
             try
             {
-                images = await Task.Run(cameraGroup.Capture);
+                return await Task.Run(cameraGroup.Capture);
             }
             catch (Exception error)
             {
@@ -334,7 +406,101 @@ namespace MultiCameraCalibration
                 }
                 throw new InvalidOperationException("本轮取像失败，已断开相机组，请重新连接。 " + error.Message, error);
             }
-            await AddInspectedGroupsAsync(new[] { new ImageGroup(nextGroupNumber, images) });
+        }
+
+        /// <summary>点击实时取像时启动循环，或请求当前循环在已发出任务结束后停止。</summary>
+        private void ToggleLiveCapture()
+        {
+            if (liveCancellation != null)
+            {
+                StopLiveCapture();
+                return;
+            }
+
+            Run("正在启动实时取像…", () =>
+            {
+                CameraGroup connected = cameraGroup;
+                var exposures = ReadExposures();
+                return RunLivePreviewAsync(CaptureBoardImagesAsync, () => Task.Run(() => connected.ApplyExposure(exposures)));
+            });
+        }
+
+        /// <summary>请求停止实时预览并刷新按钮。正在执行的 SDK 取像会继续完成或超时。</summary>
+        private void StopLiveCapture()
+        {
+            liveCancellation.Cancel();
+            statusLabel.Text = "正在停止实时取像，等待当前轮处理结束…";
+            UpdateControls();
+        }
+
+        /// <summary>
+        /// 串行取得并检测整轮图像，在 UI 线程用最新一轮替换预览，中间轮次用完即释放。
+        /// 停止后只转交最后已显示的图像及其检测结果，停止信号之后返回的图像直接释放。
+        /// </summary>
+        /// <param name="acquire">取得整轮相机图像的异步操作，完成后将图像所有权交给本方法。</param>
+        /// <param name="prepare">开始循环前执行一次的准备操作，例如向各路设备下发曝光。</param>
+        /// <returns>停止并处理最后一轮预览后完成的任务，采集异常由界面的任务入口报告。</returns>
+        /// <remarks>在窗体 UI 线程发起，由主窗口锁定会话。调用期间能够切换预览相机并请求停止。</remarks>
+        private async Task RunLivePreviewAsync(Func<Task<HImage[]>> acquire, Func<Task> prepare)
+        {
+            int followingNumber = checked(nextGroupNumber + 1);
+            using (var stop = new CancellationTokenSource())
+            {
+                liveCancellation = stop;
+                try
+                {
+                    UpdateControls();
+                    ShowPreview();
+                    await prepare();
+                    while (!stop.IsCancellationRequested)
+                    {
+                        ImageGroup captured = new ImageGroup(nextGroupNumber, await acquire());
+                        try
+                        {
+                            if (stop.IsCancellationRequested)
+                                break;
+                            ImageGroup frame = captured;
+                            GroupInspection inspection = (await Task.Run(() => session.Inspect(new[] { frame })))[frame.Number];
+                            if (stop.IsCancellationRequested)
+                                break;
+
+                            // 先更新 UI 线程持有的引用，再释放上一轮，当前画面与检测结果始终属于同一轮。
+                            ImageGroup previous = livePreview;
+                            livePreview = captured;
+                            liveInspection = inspection;
+                            captured = null;
+                            previous?.Dispose();
+                            ShowPreview();
+                            statusLabel.Text = $"实时取像 · {inspection.UsableCameraCount}/{session.Cameras.Count} 路检测到标定板";
+                        }
+                        finally
+                        {
+                            captured?.Dispose();
+                        }
+                    }
+                }
+                finally
+                {
+                    liveCancellation = null;
+                    ImageGroup displayed = livePreview;
+                    GroupInspection inspection = liveInspection;
+                    livePreview = null;
+                    liveInspection = null;
+                    if (stop.IsCancellationRequested && displayed != null)
+                    {
+                        AppendInspectedGroups(new[] { displayed },
+                            new Dictionary<int, GroupInspection> { { displayed.Number, inspection } }, followingNumber);
+                        statusLabel.Text = $"已停止实时取像，第 {displayed.Number} 组已加入队列（{inspection.UsableCameraCount}/{session.Cameras.Count} 路检测通过）。";
+                    }
+                    else
+                    {
+                        displayed?.Dispose();
+                        ShowPreview();
+                        if (stop.IsCancellationRequested)
+                            statusLabel.Text = "已停止实时取像，尚未显示完整轮次。";
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -376,6 +542,17 @@ namespace MultiCameraCalibration
                 throw;
             }
 
+            AppendInspectedGroups(newGroups, checkedGroups, followingNumber);
+        }
+
+        /// <summary>将已检测图像和对应结果一起加入会话并定位到第一组。有可用观测时使旧求解结果失效。</summary>
+        /// <param name="newGroups">同一会话中未入队的图像组，调用后由窗体拥有。</param>
+        /// <param name="checkedGroups">按组编号索引的当前会话检测结果，须覆盖所有新增组。</param>
+        /// <param name="followingNumber">新增组之后的下一个正整数编号。</param>
+        /// <remarks>仅在 UI 线程调用。调用期间保留图像及其检测状态，不重复执行 HALCON 检测。</remarks>
+        private void AppendInspectedGroups(IReadOnlyList<ImageGroup> newGroups,
+            IReadOnlyDictionary<int, GroupInspection> checkedGroups, int followingNumber)
+        {
             int firstIndex = imageGroups.Count;
             nextGroupNumber = followingNumber;
             imageGroups.AddRange(newGroups);
@@ -394,6 +571,12 @@ namespace MultiCameraCalibration
         /// </summary>
         private void OnPreviewSelectionChanged()
         {
+            if (liveCancellation != null)
+            {
+                ShowPreview();
+                return;
+            }
+
             if (busy || refreshingSelection || SelectedGroup == null)
                 return;
             ImageGroup group = SelectedGroup;
@@ -443,8 +626,8 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 绘制当前相机的已有图像，并用独立检测结果叠加标定点与坐标轴。缺图时清空画面，
-        /// 详情框始终列出同组各路的检测结果，区分缺图与已有图像检测失败。
+        /// 在实时取像时绘制最新显示轮次，否则使用队列中的选中组。板上圆点和坐标轴来自同一轮检测，
+        /// 缺图时清空画面，详情仍显示各路的检测结果。
         /// 仅在 UI 线程调用，图像须由当前会话继续持有。
         /// </summary>
         private void ShowPreview()
@@ -454,7 +637,8 @@ namespace MultiCameraCalibration
 
             HWindow window = viewport.HalconWindow;
             window.ClearWindow();
-            ImageGroup group = SelectedGroup;
+            bool live = liveCancellation != null;
+            ImageGroup group = live ? livePreview : SelectedGroup;
             int index = previewCameras.SelectedIndex;
             if (group == null || index < 0)
             {
@@ -462,7 +646,7 @@ namespace MultiCameraCalibration
                 return;
             }
 
-            GroupInspection inspection = inspections[group.Number];
+            GroupInspection inspection = live ? liveInspection : inspections[group.Number];
             string text = string.Join(Environment.NewLine, session.Cameras.Select((camera, i) =>
                 inspection.Observations[i] != null ? $"相机 {camera.Id}：检测通过，{inspection.Observations[i].Rows.Length} 个标定点。" :
                 $"相机 {camera.Id}：{inspection.Errors[i]}"));
@@ -585,6 +769,104 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
+        /// 两页任何一方有后台操作时保持当前页签，确保设备和借用的 HALCON 参数不会在操作期间切换。
+        /// </summary>
+        /// <param name="sender">主窗口页签控件。</param>
+        /// <param name="e">即将选择的页签，工作未完成时取消切换。</param>
+        private void SelectCalibrationTab(object sender, TabControlCancelEventArgs e)
+        {
+            e.Cancel = busy || refinementPage?.IsBusy == true;
+        }
+
+        /// <summary>
+        /// 运行时首次进入微调页时嵌入 WPF 控件，之后切换页签时同步二维标定结果。
+        /// 微调设备可在页签间保持连接，此时二维页暂停占用同一设备。
+        /// </summary>
+        /// <param name="sender">主窗口页签控件。</param>
+        /// <param name="e">已选中的页签。</param>
+        private void ActivateCalibrationTab(object sender, TabControlEventArgs e)
+        {
+            if (e.TabPage != refinementTab)
+            {
+                UpdateControls();
+                if (RefinementOwnsCameras)
+                    statusLabel.Text = "相机当前由激光外参微调页使用，可在微调页断开。";
+                ShowPreview();
+                return;
+            }
+
+            cameraGrid.EndEdit();
+            if (refinementPage == null)
+            {
+                var page = new RefinementPage();
+                page.InitializeRuntime(this, ReadRefinementBindings, () => descriptorPath.Text.Trim(), UpdateControls,
+                    ReleaseForRefinementAsync, RestoreAfterRefinementAsync);
+                var host = new ElementHost { Name = "refinementHost", Dock = DockStyle.Fill, Child = page };
+                refinementTab.Controls.Add(host);
+                host.BringToFront();
+                refinementLayoutHint.Hide();
+                refinementPage = page;
+            }
+            refinementPage.SetCalibrationContext(session, result);
+            UpdateControls();
+        }
+
+        /// <summary>将已连接的二维设备交给微调页，并记录是否需要在微调断开后恢复。</summary>
+        /// <returns>二维设备全部释放后完成的任务，清理错误交由微调页显示。</returns>
+        private async Task ReleaseForRefinementAsync()
+        {
+            if (cameraGroup == null)
+                return;
+            reconnectAfterRefinement = true;
+            await DisconnectAsync();
+        }
+
+        /// <summary>微调释放设备后按需恢复原二维会话，再按新的设备状态刷新两页控件。</summary>
+        /// <returns>恢复尝试结束时完成的任务，连接错误交由微调页显示。</returns>
+        private async Task RestoreAfterRefinementAsync()
+        {
+            try
+            {
+                if (reconnectAfterRefinement)
+                    await ConnectAsync();
+            }
+            finally
+            {
+                reconnectAfterRefinement = false;
+                UpdateControls();
+            }
+        }
+
+        /// <summary>
+        /// 按微调参数的相机编号匹配主窗口填写的硬件序列号，在设备交接前检查缺失或重复绑定。
+        /// </summary>
+        /// <param name="cameras">已加载的微调相机，按实际采集数组的顺序排列。</param>
+        /// <returns>与微调相机逐项对应的设备配置。微调页独立提供板图和激光图曝光。</returns>
+        /// <exception cref="InvalidOperationException">缺少序列号、编号或序列号重复。</exception>
+        private CameraInput[] ReadRefinementBindings(VerificationCamera[] cameras)
+        {
+            var serials = new Dictionary<int, string>();
+            foreach (DataGridViewRow row in cameraGrid.Rows)
+            {
+                if (!int.TryParse(Convert.ToString(row.Cells[cameraIdColumn.Index].Value), out int id) || id <= 0)
+                    throw new InvalidOperationException($"主窗口第 {row.Index + 1} 行的相机 ID 须为正整数。");
+                if (serials.ContainsKey(id))
+                    throw new InvalidOperationException($"主窗口的相机 ID {id} 重复。");
+                serials.Add(id, Convert.ToString(row.Cells[serialColumn.Index].Value).Trim());
+            }
+
+            CameraInput[] inputs = cameras.Select(camera =>
+            {
+                if (!serials.TryGetValue(camera.Id, out string serial) || serial.Length == 0)
+                    throw new InvalidOperationException($"请在主窗口为相机 {camera.Id} 绑定设备序列号。");
+                return new CameraInput(camera.Id, serial, camera.IntrinsicPath);
+            }).ToArray();
+            if (inputs.Select(camera => camera.Serial).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inputs.Length)
+                throw new InvalidOperationException("参与微调的各相机须绑定不同的设备序列号。");
+            return inputs;
+        }
+
+        /// <summary>
         /// 释放旧的内外参并清空结果。有效图像组变化时，下次需针对当前队列重新求解。
         /// </summary>
         private void InvalidateResult()
@@ -620,29 +902,46 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 工作进行中延后关闭窗体，避免后台仍借用图像或硬件句柄时释放资源。
+        /// 两页后台工作持有资源时延后关闭窗体。微调实时停止后跳过成组取像，关闭前检查是否还有未归档的摆位。
         /// </summary>
         /// <param name="e">窗体关闭事件参数，活动任务存在时取消本次关闭。</param>
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (refinementPage?.IsBusy == true)
+            {
+                e.Cancel = true;
+                refinementPage.StopLiveForClose();
+            }
             if (busy)
             {
                 e.Cancel = true;
-                statusLabel.Text = "当前操作尚未完成。";
+                if (liveCancellation != null)
+                {
+                    closeAfterLive = true;
+                    if (!liveCancellation.IsCancellationRequested)
+                        StopLiveCapture();
+                }
+                else
+                {
+                    statusLabel.Text = "当前操作尚未完成。";
+                }
             }
+            if (!e.Cancel && refinementPage?.ConfirmDiscardUnsaved() == false)
+                e.Cancel = true;
             base.OnFormClosing(e);
         }
 
         /// <summary>
-        /// 关闭窗体时释放相机组、外参、全部原图和会话内参。
-        /// 即使相机释放报错，也会继续释放 HALCON 资源。
+        /// 关闭窗体时释放微调页、两页的相机资源、外参、原图和会话内参。
+        /// 即使设备释放报错，也继续清理剩余资源。
         /// </summary>
         /// <param name="e">已结束的窗体关闭事件参数。</param>
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             try
             {
-                cameraGroup?.Dispose();
+                try { refinementPage?.Dispose(); }
+                finally { cameraGroup?.Dispose(); }
             }
             catch (Exception ex)
             {

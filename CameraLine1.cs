@@ -4,8 +4,8 @@ using BaslerCamera;
 namespace MultiCameraCalibration
 {
     /// <summary>
-    /// 控制单台相机的 Line1 输出。海康等设备使用曝光事件和线路反相，
-    /// 迈德威视 ChinaVision 固件使用 Out0 频闪和 GPIO 模式。
+    /// 控制单台相机的 Line1 输出。手动开关使用静态电平，逐台取像前切换到曝光同步。
+    /// 海康等设备使用线路反相，迈德威视 ChinaVision 固件使用 Out0 的 GPIO 和频闪模式。
     /// 本对象借用已打开的 MVS 句柄，不负责关闭设备。相机组负责串行调用并在关闭前撤销手动输出。
     /// </summary>
     internal sealed class CameraLine1
@@ -19,8 +19,11 @@ namespace MultiCameraCalibration
         /// <summary>该设备是否使用 ChinaVision 的 Out0 和 GPOut0 节点。</summary>
         private readonly bool mindVision;
 
-        /// <summary>已进入或尝试进入手动输出，关闭前须将输出恢复为非激活状态。</summary>
+        /// <summary>手动输出已激活或仍需清理，断开设备前应将该线路置为非激活电平。</summary>
         private bool manualOutput;
+
+        /// <summary>通用设备的静态信号源原始电平。它决定手动输出熄灭时所需的 LineInverter 值。</summary>
+        private bool manualIdleInverter;
 
         /// <summary>
         /// 保存 Line1 控制所需的相机信息。构造时不访问设备，避免影响只使用取像功能的调用方。
@@ -36,7 +39,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 将 Line1 配置为随曝光输出，灯在曝光开始时打开。先撤销手动输出。
+        /// 将 Line1 配置为曝光同步。先关闭可能仍激活的手动电平，再选择曝光事件和启用频闪。
         /// ChinaVision 脉宽按设备当前曝光计算，海康频闪节点以零脉宽跟随曝光。
         /// 调用时须已完成曝光设置，且没有正在执行的触发。
         /// </summary>
@@ -64,49 +67,48 @@ namespace MultiCameraCalibration
             SelectLine1();
             Check(device.MV_CC_SetBoolValue_NET("LineInverter", false), "设置 Line1 为非反相输出");
             if (device.MV_CC_SetEnumValueByString_NET("LineSource", "ExposureActive") == MvCamera.MV_OK)
-                return;
-
-            // 海康的 ExposureStartActive 使用独立的频闪宽度和延迟节点。宽度为零时跟随曝光。
-            Check(device.MV_CC_SetEnumValueByString_NET("LineSource", "ExposureStartActive"), "设置 Line1 曝光同步信号源");
-            Check(device.MV_CC_SetIntValueEx_NET("StrobeLineDuration", 0), "设置 Line1 频闪跟随曝光时长");
-            ResetDelay("StrobeLineDelay");
-            ResetDelay("StrobeLinePreDelay");
-            Check(device.MV_CC_SetBoolValue_NET("StrobeEnable", true), "启用 Line1 频闪");
-        }
-
-        /// <summary>
-        /// 控制本机 Line1 常亮。ChinaVision 使用 GPOut0，其他支持的设备通过反相使曝光信号在空闲时有效。
-        /// 关闭常亮会恢复本机曝光同步。调用方须保证手动点亮期间本机不进行取像。
-        /// </summary>
-        /// <param name="enabled">为真时独立点亮光源，为假时撤销手动输出并恢复曝光同步。</param>
-        /// <exception cref="InvalidOperationException">MVS 无法切换输出模式或电平。</exception>
-        internal void SetManual(bool enabled)
-        {
-            if (!enabled)
             {
-                UseExposureSync();
+                // 有的机型在 ExposureActive 下也保留独立的频闪开关，手动模式可能已关闭它。
+                TrySetStrobeEnabled(true);
                 return;
             }
 
+            // 海康的 ExposureStartActive 使用独立的频闪宽度和延迟节点。宽度为零时跟随曝光。
+            Check(device.MV_CC_SetEnumValueByString_NET("LineSource", "ExposureStartActive"), "设置 Line1 曝光同步信号源");
+            Check(device.MV_CC_SetBoolValue_NET("StrobeEnable", true), "启用 Line1 频闪");
+            Check(device.MV_CC_SetIntValueEx_NET("StrobeLineDuration", 0), "设置 Line1 频闪跟随曝光时长");
+            ResetDelay("StrobeLineDelay");
+            ResetDelay("StrobeLinePreDelay");
+        }
+
+        /// <summary>
+        /// 将本机 Line1 切到静态电平输出，并按请求打开或关闭光源。海康设备关闭频闪并切换反相，
+        /// ChinaVision 使用通用输出模式和低电平有效的 GPOut0。调用时该相机须处于空闲状态。
+        /// </summary>
+        /// <param name="enabled">为真时保持手动点亮，为假时保持手动熄灭。两种状态均保持静态电平模式。</param>
+        /// <exception cref="InvalidOperationException">MVS 无法切换输出模式或电平。</exception>
+        internal void SetManual(bool enabled)
+        {
             if (mindVision)
             {
                 // 设为通用输出后只控制 Out0，不改变其他线路的配置。
                 Check(device.MV_CC_SetEnumValue_NET("Out0Mod", 0x8), "将 Line1 切到通用输出");
                 manualOutput = true;
-                Check(device.MV_CC_SetIntValueEx_NET("GPOut0", 1), "打开 Line1 手动输出");
+                Check(device.MV_CC_SetIntValueEx_NET("GPOut0", enabled ? 0 : 1), "设置 Line1 手动电平");
             }
             else
             {
-                UseExposureSync();
-                // 当前设备只等待软件触发。反相令曝光信号在空闲时保持有效，采集前恢复正常极性。
+                SelectLine1();
+                manualIdleInverter = TrySetStrobeEnabled(false) ? false : SelectStaticSource();
                 manualOutput = true;
-                Check(device.MV_CC_SetBoolValue_NET("LineInverter", true), "打开 Line1 手动输出");
+                Check(device.MV_CC_SetBoolValue_NET("LineInverter", enabled != manualIdleInverter), "设置 Line1 电平反转");
             }
+            manualOutput = enabled;
         }
 
         /// <summary>
-        /// 撤销可能残留的手动输出，用于采集前和关闭设备前。
-        /// 只有 SDK 确认成功后才清除状态，失败时允许相机关闭流程再次尝试。
+        /// 在当前静态模式下关闭可能仍激活的手动输出，用于采集前和关闭设备前。
+        /// 只有 SDK 确认成功后才清除待清理状态，失败时允许相机关闭流程再次尝试。
         /// </summary>
         /// <exception cref="InvalidOperationException">MVS 无法把 Line1 恢复为空闲状态。</exception>
         internal void ReleaseManualOutput()
@@ -115,11 +117,11 @@ namespace MultiCameraCalibration
                 return;
 
             if (mindVision)
-                Check(device.MV_CC_SetIntValueEx_NET("GPOut0", 0), "关闭 Line1 手动输出");
+                Check(device.MV_CC_SetIntValueEx_NET("GPOut0", 1), "关闭 Line1 手动输出");
             else
             {
                 SelectLine1();
-                Check(device.MV_CC_SetBoolValue_NET("LineInverter", false), "关闭 Line1 手动输出");
+                Check(device.MV_CC_SetBoolValue_NET("LineInverter", manualIdleInverter), "关闭 Line1 手动输出");
             }
             manualOutput = false;
         }
@@ -134,6 +136,38 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
+        /// 为没有独立频闪开关的 GenICam 设备选择静态用户输出信号。保留用户输出位的原值，
+        /// 由 Line1 的反相位决定本线路电平，避免修改可能被其他线路使用的同一输出位。
+        /// </summary>
+        /// <returns>静态源的原始高低电平，也是在本线路熄灭时需要设置的反相值。</returns>
+        /// <exception cref="InvalidOperationException">设备不支持读取或为当前线路选择静态用户输出。</exception>
+        private bool SelectStaticSource()
+        {
+            Check(device.MV_CC_SetEnumValueByString_NET("UserOutputSelector", "UserOutput0"), "选择静态用户输出");
+            bool level = false;
+            Check(device.MV_CC_GetBoolValue_NET("UserOutputValue", ref level), "读取静态用户输出电平");
+            Check(device.MV_CC_SetEnumValueByString_NET("LineSource", "UserOutput0"), "将 Line1 切到静态用户输出");
+            return level;
+        }
+
+        /// <summary>切换已选 Line1 的独立频闪开关。开关存在时读回当前状态，只有需要切换时才写入。</summary>
+        /// <param name="enabled">为真时启用频闪，为假时停止曝光事件驱动的输出。</param>
+        /// <returns>开关可用且已达到所需状态时为真；该节点不可用时为假。</returns>
+        /// <exception cref="InvalidOperationException">可用开关的读取或写入失败。</exception>
+        private bool TrySetStrobeEnabled(bool enabled)
+        {
+            const string node = "StrobeEnable";
+            bool current = false;
+            int status = device.MV_CC_GetBoolValue_NET(node, ref current);
+            if (IsNodeUnavailable(node, status))
+                return false;
+            Check(status, "读取 Line1 的频闪开关");
+            if (current != enabled)
+                Check(device.MV_CC_SetBoolValue_NET(node, enabled), enabled ? "启用 Line1 频闪" : "停用 Line1 频闪");
+            return true;
+        }
+
+        /// <summary>
         /// 清零设备提供的频闪偏移节点。只读且已为零的节点无需写入，设备明确未提供的节点可以跳过。
         /// 已提供的节点若不能读取或清零，则报告对应的 SDK 错误。
         /// </summary>
@@ -143,18 +177,27 @@ namespace MultiCameraCalibration
         {
             var value = new MvCamera.MVCC_INTVALUE_EX();
             int status = device.MV_CC_GetIntValueEx_NET(node, ref value);
-            if (status == MvCamera.MV_E_SUPPORT || status == MvCamera.MV_E_GC_PROPERTY)
+            if (IsNodeUnavailable(node, status))
                 return;
-            if (status == MvCamera.MV_E_GC_ACCESS)
-            {
-                var access = MvCamera.MV_XML_AccessMode.AM_Undefined;
-                if (device.MV_XML_GetNodeAccessMode_NET(node, ref access) == MvCamera.MV_OK &&
-                    (access == MvCamera.MV_XML_AccessMode.AM_NI || access == MvCamera.MV_XML_AccessMode.AM_NA))
-                    return;
-            }
             Check(status, $"读取 Line1 的 {node}");
             if (value.nCurValue != 0)
                 Check(device.MV_CC_SetIntValueEx_NET(node, 0), $"清零 Line1 的 {node}");
+        }
+
+        /// <summary>判断失败是否来自设备当前未实现或未提供的可选节点。其他 SDK 错误由调用方报告。</summary>
+        /// <param name="node">发生读取失败的 GenICam 节点名称。</param>
+        /// <param name="status">MVS 读取节点时返回的状态码。</param>
+        /// <returns>确认可选节点不可用时为真，节点可用或原因未知时为假。</returns>
+        private bool IsNodeUnavailable(string node, int status)
+        {
+            if (status == MvCamera.MV_E_SUPPORT || status == MvCamera.MV_E_GC_PROPERTY)
+                return true;
+            if (status != MvCamera.MV_E_GC_ACCESS)
+                return false;
+
+            var access = MvCamera.MV_XML_AccessMode.AM_Undefined;
+            return device.MV_XML_GetNodeAccessMode_NET(node, ref access) == MvCamera.MV_OK &&
+                (access == MvCamera.MV_XML_AccessMode.AM_NI || access == MvCamera.MV_XML_AccessMode.AM_NA);
         }
 
         /// <summary>

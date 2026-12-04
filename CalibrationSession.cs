@@ -527,6 +527,13 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
+        /// 借用二维会话从输入文件加载的固定内参，供微调在固定内参模式下复用精确的会话参数。
+        /// </summary>
+        /// <param name="cameraIndex">按相机 ID 升序排列的会话索引，从零开始。</param>
+        /// <returns>会话持有的 HALCON 内参元组。调用方不得修改或释放，在会话释放之后不得访问。</returns>
+        internal HTuple BorrowIntrinsics(int cameraIndex) => intrinsics[cameraIndex];
+
+        /// <summary>
         /// 释放从文件加载的全部 HALCON 内参。调用前须结束使用本会话的后台任务。
         /// </summary>
         public void Dispose()

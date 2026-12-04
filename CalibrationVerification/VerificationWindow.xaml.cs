@@ -33,9 +33,6 @@ namespace CalibrationVerification
         /// <summary>当前生效的参数组。窗口负责释放各相机的 HALCON 参数。</summary>
         private VerificationCamera[] cameras = Array.Empty<VerificationCamera>();
 
-        /// <summary>已加载参数批次的实际参考相机编号。</summary>
-        private int referenceCameraId;
-
         /// <summary>在线采集会话。仅当整组都成功连接时存在。</summary>
         private CameraGroup group;
 
@@ -136,7 +133,6 @@ namespace CalibrationVerification
                 var setup = await Task.Run(() => VerificationCamera.Load(root, extrinsics, reference, readRoi));
                 ClearSetup();
                 cameras = setup.Cameras;
-                referenceCameraId = setup.Reference;
                 CloudTitle.Text = $"融合点云（Cam{setup.Reference} 坐标，mm）";
                 CameraList.ItemsSource = cameras;
                 CameraList.SelectedIndex = 0;
@@ -254,7 +250,7 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 手动点亮当前选中相机的 Line1，便于对该路光源进行独立检查。
+        /// 将当前选中相机的 Line1 切到电平控制并持续点亮，供独立检查光源使用。
         /// </summary>
         /// <param name="sender">打开 Line1 按钮。</param>
         /// <param name="e">按钮触发的路由事件。</param>
@@ -264,7 +260,7 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 关掉当前选中相机的常亮输出，并使它恢复为曝光时点亮。
+        /// 将当前选中相机的 Line1 切到电平控制并保持熄灭。采集流程会自动恢复曝光同步。
         /// </summary>
         /// <param name="sender">关闭 Line1 按钮。</param>
         /// <param name="e">按钮触发的路由事件。</param>
@@ -274,9 +270,9 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 锁定当前所选相机，后台切换该设备的 Line1，结束后在界面显示结果。
+        /// 锁定当前所选相机，后台设置该设备的静态电平并显示结果。
         /// </summary>
-        /// <param name="enabled">为真时持续点亮，为假时恢复曝光同步。</param>
+        /// <param name="enabled">为真时持续点亮，为假时持续熄灭。</param>
         private Task SetSelectedLine1(bool enabled)
         {
             int index = CameraList.SelectedIndex;
@@ -284,7 +280,8 @@ namespace CalibrationVerification
             return RunOperation($"正在切换 {name} 的 Line1…", async () =>
             {
                 await Task.Run(() => group.SetLine1(index, enabled));
-                Status.Text = enabled ? $"{name} 的 Line1 已手动点亮。" : $"{name} 已关闭常亮，Line1 已恢复曝光同步。";
+                Status.Text = enabled ? $"{name} 的 Line1 已切到电平控制并点亮。" :
+                    $"{name} 的 Line1 已切到电平控制并熄灭。采集时会自动恢复曝光同步。";
             });
         }
 
@@ -384,13 +381,18 @@ namespace CalibrationVerification
         /// <exception cref="AggregateException">后台重建失败，包含对应相机的错误详情。</exception>
         private async Task ProcessImages(Func<Task<HImage[]>> acquire)
         {
-            var settings = ReadLaserSettings();
+            if (!double.TryParse(SigmaInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sigma) ||
+                !double.TryParse(LowInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double low) ||
+                !double.TryParse(HighInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double high) ||
+                !int.TryParse(MinPointsInput.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minPoints) ||
+                !IsFinite(sigma) || !IsFinite(low) || !IsFinite(high) || sigma <= 0 || low < 0 || high <= 0 || low > high || minPoints < 2)
+                throw new ArgumentException("请输入有效的激光参数。σ 和高阈值须大于零，低阈值在 0 到高阈值之间，最少点数至少为 2。");
+
             ClearResults();
             HImage[] images = await acquire();
             try
             {
-                results = await Task.Run(() => LaserReconstruction.Run(cameras, images,
-                    settings.Sigma, settings.Low, settings.High, settings.Minimum));
+                results = await Task.Run(() => LaserReconstruction.Run(cameras, images, sigma, low, high, minPoints));
             }
             catch
             {
@@ -400,90 +402,6 @@ namespace CalibrationVerification
             }
             resultImages = images;
             ShowResults();
-        }
-
-        /// <summary>读取并验证激光中心线参数，确保融合与微调使用同一组算子设置。</summary>
-        /// <returns>高斯尺度、低高响应阈值和最少轮廓点数。</returns>
-        /// <exception cref="ArgumentException">参数格式无效或数值超出允许范围。</exception>
-        private (double Sigma, double Low, double High, int Minimum) ReadLaserSettings()
-        {
-            if (!double.TryParse(SigmaInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sigma) ||
-                !double.TryParse(LowInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double low) ||
-                !double.TryParse(HighInput.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double high) ||
-                !int.TryParse(MinPointsInput.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minimum) ||
-                !IsFinite(sigma) || !IsFinite(low) || !IsFinite(high) || sigma <= 0 || low < 0 || high <= 0 || low > high || minimum < 2)
-                throw new ArgumentException("请输入有效的激光参数。σ 和高阈值须大于零，低阈值在 0 到高阈值之间，最少点数至少为 2。");
-            return (sigma, low, high, minimum);
-        }
-
-        /// <summary>
-        /// 在当前已加载的参数和设备会话上打开微调窗口。窗口以模态运行，
-        /// 相机参数和中心线配置在处理期间由主窗口保持有效。
-        /// </summary>
-        /// <param name="sender">激光外参微调按钮。</param>
-        /// <param name="e">按钮触发的路由事件。</param>
-        private async void RefinementClicked(object sender, RoutedEventArgs e)
-        {
-            CameraList.CommitEdit(DataGridEditingUnit.Row, true);
-            await RunOperation("激光外参微调正在使用当前标定参数…", () =>
-            {
-                var window = new RefinementWindow(cameras, referenceCameraId, ReadLaserSettings(),
-                    () => group != null && cameras.All(camera => camera.Roi != null), CaptureRefinementFrame) { Owner = this };
-                window.ShowDialog();
-                Status.Text = "已退出激光外参微调。";
-                return Task.CompletedTask;
-            });
-        }
-
-        /// <summary>
-        /// 采集当前微调阶段的整轮图像。圆点阶段在操作员已物理禁用激光后建立曝光同步基线，再普通取像。
-        /// 激光阶段复用逐台曝光。任一阶段失败后尝试恢复该基线，并断开会话清除待处理触发。
-        /// </summary>
-        /// <param name="laser">为真时逐台采集激光帧，为假时普通同步采集；调用方须在前置提示中确认现场状态。</param>
-        /// <returns>逐相机对应的整组 HALCON 图像，调用方接管释放。</returns>
-        /// <exception cref="InvalidOperationException">会话不可用、未校验 ROI 或某一阶段采集失败。</exception>
-        /// <exception cref="AggregateException">采集和曝光同步恢复或断开均出现错误。</exception>
-        private async Task<HImage[]> CaptureRefinementFrame(bool laser)
-        {
-            CameraGroup current = group;
-            if (current == null || cameras.Any(camera => camera.Roi == null))
-                throw new InvalidOperationException("在线微调需连接全部相机，并在加载时启用经设备读回核对的 Param.xml ROI。");
-            if (!int.TryParse(IntervalInput.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int interval) || interval <= 0)
-                throw new ArgumentException("相机间隔须为正整数，单位为毫秒。");
-            IReadOnlyDictionary<int, float?> exposures = ReadExposures();
-            try
-            {
-                return await Task.Run(() =>
-                {
-                    current.ApplyExposure(exposures);
-                    if (laser)
-                        return current.CaptureSequential(interval);
-
-                    // 操作员已物理禁用激光。此处撤销可能的常亮并建立曝光同步基线，曝光禁光由外部保证。
-                    for (int i = 0; i < cameras.Length; i++)
-                        current.SetLine1(i, false);
-                    return current.Capture();
-                });
-            }
-            catch (Exception error)
-            {
-                var errors = new List<Exception> { error };
-                errors.AddRange(await Task.Run(() =>
-                {
-                    var recovery = new List<Exception>();
-                    for (int i = 0; i < cameras.Length; i++)
-                    {
-                        try { current.SetLine1(i, false); }
-                        catch (Exception failure) { recovery.Add(failure); }
-                    }
-                    return recovery;
-                }));
-                try { await DisconnectAsync(); }
-                catch (Exception failure) { errors.Add(failure); }
-                if (errors.Count > 1)
-                    throw new AggregateException("采集失败，设备或光源恢复亦发生错误。", errors);
-                throw new InvalidOperationException($"采集失败，已断开相机。{error.Message}", error);
-            }
         }
 
         /// <summary>
@@ -683,7 +601,6 @@ namespace CalibrationVerification
             DisconnectButton.IsEnabled = !busy && group != null;
             CaptureButton.IsEnabled = !busy && group != null;
             OfflineButton.IsEnabled = !busy && cameras.Length != 0;
-            RefinementButton.IsEnabled = !busy && cameras.Length != 0;
             SaveButton.IsEnabled = !busy && resultImages != null;
             FitButton.IsEnabled = !busy && results != null && results.Any(result => result.Points.Count != 0);
         }

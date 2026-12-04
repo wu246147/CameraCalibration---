@@ -1,0 +1,191 @@
+<UserControl x:Class="MultiCameraCalibration.LaserRefinement.RefinementPage"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:h="http://helix-toolkit.org/wpf"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="1140" d:DesignHeight="745"
+        Background="{DynamicResource {x:Static SystemColors.ControlBrushKey}}">
+    <UserControl.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="Margin" Value="5,0,0,0" />
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="5,3" />
+        </Style>
+        <BooleanToVisibilityConverter x:Key="OverlayVisibility" />
+        <DataTemplate x:Key="CaptureFrameTemplate">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Bottom" Text="{Binding Detail}" TextWrapping="Wrap" Margin="6,4" />
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="3,0,3,4">
+                    <TextBlock Text="缩放" VerticalAlignment="Center" />
+                    <Slider x:Name="FrameZoom" Width="82" Margin="5,0" Minimum="0.5" Maximum="5" Value="1"
+                            SmallChange="0.1" LargeChange="0.5" VerticalAlignment="Center" AutomationProperties.Name="图像缩放" />
+                    <TextBlock Text="{Binding Value, ElementName=FrameZoom, StringFormat={}{0:P0}}" VerticalAlignment="Center" />
+                    <Button Content="适应" Padding="6,2" Click="ResetImageZoom" Tag="{Binding ElementName=FrameZoom}" />
+                </StackPanel>
+                <Grid x:Name="FrameViewport" Background="#141B23" ClipToBounds="True">
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" CanContentScroll="False"
+                                  HorizontalContentAlignment="Left" VerticalContentAlignment="Top" PanningMode="Both"
+                                  PreviewMouseWheel="ZoomPreviewOnWheel" PreviewMouseLeftButtonDown="BeginPreviewPan"
+                                  PreviewMouseMove="MovePreviewPan" PreviewMouseLeftButtonUp="EndPreviewPan"
+                                  LostMouseCapture="ReleasePreviewPan" Tag="{Binding ElementName=FrameZoom}">
+                        <Viewbox Width="{Binding ActualWidth, ElementName=FrameViewport}"
+                                 Height="{Binding ActualHeight, ElementName=FrameViewport}" Stretch="Uniform">
+                            <Viewbox.LayoutTransform>
+                                <ScaleTransform ScaleX="{Binding Value, ElementName=FrameZoom}" ScaleY="{Binding Value, ElementName=FrameZoom}" />
+                            </Viewbox.LayoutTransform>
+                            <Grid Width="{Binding Preview.PixelWidth}" Height="{Binding Preview.PixelHeight}">
+                                <Image Source="{Binding Preview}" Stretch="Fill" />
+                                <Path Data="{Binding BoardRegion}" Stroke="#FFD166" StrokeThickness="1.5" StrokeDashArray="4 3"
+                                      Visibility="{Binding Tag, RelativeSource={RelativeSource AncestorType={x:Type GroupBox}}, Converter={StaticResource OverlayVisibility}}" />
+                                <Path Data="{Binding Overlay}" Stroke="#5FFFA8" StrokeThickness="2"
+                                      Visibility="{Binding Tag, RelativeSource={RelativeSource AncestorType={x:Type GroupBox}}, Converter={StaticResource OverlayVisibility}}" />
+                            </Grid>
+                        </Viewbox>
+                    </ScrollViewer>
+                </Grid>
+            </DockPanel>
+        </DataTemplate>
+    </UserControl.Resources>
+    <DockPanel Margin="14">
+        <TextBlock DockPanel.Dock="Top" x:Name="SetupText" FontWeight="SemiBold" Margin="0,0,0,10"
+                   d:Text="参考相机 Cam1，已加载 2 路。微调需要至少 4 个拟合摆位，导出另需 2 个独立留出摆位。" />
+        <StackPanel DockPanel.Dock="Top">
+            <StackPanel x:Name="SetupPanel" Margin="0,0,0,8">
+                <Grid Margin="0,0,0,5">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="90" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="标定参数目录" VerticalAlignment="Center" />
+                    <TextBox Grid.Column="1" x:Name="ParameterPath" TextChanged="SetupChanged"
+                             ToolTip="每个 CamN 子目录放光平面 LightInCam.dat、历史外参 CamInCamN.dat 和配套内参。使用本轮二维结果时只需光平面文件。" />
+                    <Button Grid.Column="2" Content="浏览…" Click="BrowseParameters" />
+                </Grid>
+                <Expander x:Name="SeparateExtrinsics" Header="历史外参另存时指定目录" IsExpanded="False" Margin="0,0,0,5">
+                    <Grid Margin="0,4,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="90" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="独立外参目录" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" x:Name="ExtrinsicPath" TextChanged="SetupChanged"
+                                 ToolTip="填写后优先使用该目录的外参及配套内参。清空后从标定参数目录读取。" />
+                        <Button Grid.Column="2" Content="浏览…" Click="BrowseExtrinsics" />
+                    </Grid>
+                </Expander>
+                <WrapPanel>
+                    <CheckBox x:Name="CurrentResultOption" Content="使用本轮二维标定结果" VerticalAlignment="Center"
+                              Margin="0,0,15,0" Checked="SetupChanged" Unchecked="SetupChanged" />
+                    <TextBlock Text="参考相机 ID" VerticalAlignment="Center" />
+                    <TextBox x:Name="ReferenceInput" Width="55" Margin="6,0,12,0" TextChanged="SetupChanged"
+                             ToolTip="加载历史批次时，留空以查找唯一的公共参考相机。" />
+                    <CheckBox x:Name="RoiOption" Content="按 Param.xml 设置采集 ROI" VerticalAlignment="Center" Margin="0,0,8,0"
+                              ToolTip="默认沿用相机当前窗口，并核对图像尺寸、零偏移和无翻转。需要按配置设置裁剪窗口或翻转时勾选。"
+                              Checked="SetupChanged" Unchecked="SetupChanged" />
+                    <Button x:Name="LoadButton" Content="加载微调参数" Click="LoadParameters" />
+                </WrapPanel>
+            </StackPanel>
+            <WrapPanel Margin="0,1,0,7" VerticalAlignment="Center">
+                <Button x:Name="ConnectButton" Content="连接微调相机" Click="ToggleConnection" Margin="0,0,8,0" />
+                <StackPanel x:Name="CaptureOptions" Orientation="Horizontal">
+                    <TextBlock Text="在线采集组号" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBox x:Name="GroupNumber" Text="1" Width="56" ToolTip="加入列表时使用的摆位编号。" />
+                </StackPanel>
+                <Button x:Name="CaptureGroupButton" Content="采集一组" Click="CaptureGroupClicked" />
+                <Button x:Name="LiveButton" Content="2D 实时取像" Click="ToggleLiveCapture" />
+            </WrapPanel>
+            <WrapPanel x:Name="ExposurePanel" Margin="0,0,0,7">
+                <TextBlock Text="2D 曝光（μs）" VerticalAlignment="Center" Margin="0,0,4,0" />
+                <TextBox x:Name="BoardExposureInput" Width="65" Text="10000" ToolTip="各路 2D 预览和圆点板取像共用此曝光。" />
+                <TextBlock Text="激光曝光（μs）" VerticalAlignment="Center" Margin="10,0,4,0" />
+                <TextBox x:Name="LaserExposureInput" Width="65" Text="100" ToolTip="各路逐台激光取像共用此曝光。" />
+                <TextBlock Text="相机间隔 ms" VerticalAlignment="Center" Margin="10,0,4,0" />
+                <TextBox x:Name="IntervalInput" Width="49" Text="100" />
+            </WrapPanel>
+            <WrapPanel x:Name="FitPanel" Margin="0,0,0,10">
+                <TextBlock Text="σ" VerticalAlignment="Center" Margin="0,0,4,0" />
+                <TextBox x:Name="SigmaInput" Width="42" Text="1.5" TextChanged="InputChanged" />
+                <TextBlock Text="低阈值" VerticalAlignment="Center" Margin="8,0,4,0" />
+                <TextBox x:Name="LowInput" Width="42" Text="3" TextChanged="InputChanged" />
+                <TextBlock Text="高阈值" VerticalAlignment="Center" Margin="8,0,4,0" />
+                <TextBox x:Name="HighInput" Width="42" Text="8" TextChanged="InputChanged" />
+                <TextBlock Text="最少点数" VerticalAlignment="Center" Margin="8,0,4,0" />
+                <TextBox x:Name="MinPointsInput" Width="42" Text="20" TextChanged="InputChanged" />
+                <Button x:Name="FitButton" Content="微调并验证" Click="RunClicked" FontWeight="SemiBold" />
+                <Button x:Name="ExportButton" Content="导出候选到新目录…" Click="ExportClicked" />
+            </WrapPanel>
+        </StackPanel>
+        <TextBlock DockPanel.Dock="Bottom" x:Name="StatusText" Margin="0,8,0,0" TextWrapping="Wrap" />
+        <TabControl x:Name="ResultTabs">
+            <TabItem x:Name="CapturePreviewTab" Header="取像预览">
+                <DockPanel Margin="8">
+                    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                        <TextBlock Text="预览相机" VerticalAlignment="Center" />
+                        <ComboBox x:Name="CaptureCameraPicker" Width="140" Margin="8,0,16,0" SelectionChanged="RefreshFramePreview" />
+                        <CheckBox x:Name="ShowOverlay" Content="显示检测叠加" IsChecked="True" VerticalAlignment="Center" Margin="0,0,16,0" />
+                        <TextBlock x:Name="CapturePreviewStatus" Text="采图后在这里查看本组图像。" VerticalAlignment="Center" />
+                    </WrapPanel>
+                    <DockPanel DockPanel.Dock="Left" Width="154" Margin="0,0,8,0">
+                        <TextBlock DockPanel.Dock="Top" Text="采集列表" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,4,0,0">
+                            <TextBlock x:Name="GroupSummary" TextWrapping="Wrap" Margin="0,0,0,4" d:Text="4 组拟合，2 组留出" />
+                            <Button x:Name="OpenBatchButton" Content="打开批次…" Margin="0,0,0,3" Click="OpenBatchClicked" />
+                            <Button x:Name="SaveBatchButton" Content="保存整个批次…" Margin="0,0,0,3" Click="SaveBatchClicked" />
+                            <Button x:Name="RemoveGroupButton" Content="移除所选组" Margin="0" Click="RemoveGroupClicked" />
+                        </StackPanel>
+                        <ListBox x:Name="CaptureList" DisplayMemberPath="DisplayName" SelectionChanged="SelectCaptureGroup"
+                                 AutomationProperties.Name="微调摆位列表">
+                            <ListBox.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="切换拟合或留出" Click="ToggleGroupUse" />
+                                    <MenuItem Header="清空列表" Click="ClearGroupsClicked" />
+                                </ContextMenu>
+                            </ListBox.ContextMenu>
+                        </ListBox>
+                    </DockPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <GroupBox Header="圆点板图" Margin="0,0,6,0" Tag="{Binding IsChecked, ElementName=ShowOverlay}">
+                            <ContentControl x:Name="BoardPreview" ContentTemplate="{StaticResource CaptureFrameTemplate}"
+                                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                        </GroupBox>
+                        <GroupBox Header="激光图" Grid.Column="1" Margin="6,0,0,0" Tag="{Binding IsChecked, ElementName=ShowOverlay}">
+                            <ContentControl x:Name="LaserPreview" ContentTemplate="{StaticResource CaptureFrameTemplate}"
+                                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                        </GroupBox>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+            <TabItem x:Name="ValidationTab" Header="留出验证">
+        <Grid Margin="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="5*" />
+                <ColumnDefinition Width="7*" />
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="ReportBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                     Margin="0,0,12,0" AutomationProperties.Name="微调验证报告" />
+            <DockPanel Grid.Column="1">
+                <ComboBox x:Name="ViewPicker" DockPanel.Dock="Top" Margin="0,0,0,6"
+                          SelectionChanged="RefreshCloud" AutomationProperties.Name="留出组和相机" />
+                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                    <CheckBox x:Name="BeforeOption" Content="原外参（橙色）" Margin="0,0,12,0" IsChecked="True"
+                              Click="RefreshCloud" />
+                    <CheckBox x:Name="AfterOption" Content="候选（蓝色）" Margin="0,0,12,0" IsChecked="True"
+                              Click="RefreshCloud" />
+                    <TextBlock Text="白框为独立板区，坐标单位 mm" />
+                </WrapPanel>
+                <h:HelixViewport3D x:Name="Cloud" Background="#101A25" ShowCoordinateSystem="True" ShowViewCube="True" />
+            </DockPanel>
+        </Grid>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</UserControl>

@@ -75,6 +75,9 @@ namespace MultiCameraCalibration
         /// <summary>各相机的可选成像参数恢复操作，在停止采集后、关闭设备前执行。</summary>
         private readonly Action[] restoreImaging;
 
+        /// <summary>微调连线时记录的原曝光恢复操作，在停止采集后、关闭设备前执行。</summary>
+        private readonly Action[] restoreExposure;
+
         /// <summary>
         /// 为固定相机列表建立句柄和生命周期状态，不在构造时访问设备。
         /// </summary>
@@ -88,6 +91,7 @@ namespace MultiCameraCalibration
             streaming = new bool[cameras.Count];
             line1Outputs = new CameraLine1[cameras.Count];
             restoreImaging = new Action[cameras.Count];
+            restoreExposure = new Action[cameras.Count];
         }
 
         /// <summary>
@@ -152,11 +156,12 @@ namespace MultiCameraCalibration
         /// <param name="exposures">按相机 ID 索引的曝光时间，单位为微秒，空值沿用设备设置。</param>
         /// <param name="configureImaging">可为空。接收组内索引和已打开的设备，可返回关闭前的恢复操作。
         /// 不同设备的回调可以并行执行。回调借用设备，不得启动或关闭设备，抛出异常前须尝试恢复已修改的参数。</param>
+        /// <param name="preserveExposure">为真时记录各设备的原曝光设置，并在关闭前恢复，供交替曝光采集使用。</param>
         /// <returns>完整在线的相机组，由调用方负责关闭。</returns>
         /// <exception cref="InvalidOperationException">无法按序列号绑定设备。</exception>
         /// <exception cref="AggregateException">设备初始化或回收失败，包含每台设备的具体错误。</exception>
         public static CameraGroup Connect(IReadOnlyList<CameraInput> cameras, IReadOnlyDictionary<int, float?> exposures,
-            Func<int, MvCamera, Action> configureImaging)
+            Func<int, MvCamera, Action> configureImaging, bool preserveExposure = false)
         {
             if (cameras.Any(camera => camera.Serial.Length == 0))
                 throw new InvalidOperationException("连接前请为每个相机 ID 填写设备序列号。");
@@ -176,7 +181,7 @@ namespace MultiCameraCalibration
             var group = new CameraGroup(cameras);
             try
             {
-                Parallel.For(0, cameras.Count, index => group.Open(index, selected[index], exposures[cameras[index].Id], configureImaging));
+                Parallel.For(0, cameras.Count, index => group.Open(index, selected[index], exposures[cameras[index].Id], configureImaging, preserveExposure));
                 return group;
             }
             catch (Exception error)
@@ -201,6 +206,64 @@ namespace MultiCameraCalibration
         public void ApplyExposure(IReadOnlyDictionary<int, float?> exposures)
         {
             Parallel.For(0, cameras.Count, i => SetExposure(i, exposures[cameras[i].Id]));
+        }
+
+        /// <summary>将所有激光切到静态关闭电平，然后为圆点板图或实时预览设置 2D 曝光。</summary>
+        /// <param name="exposures">按相机 ID 提供每台相机的有效手动曝光，单位为微秒。</param>
+        /// <remarks>设备须已连接。调用方在后台串行操作整组设备，并负责连接失败后的清理。</remarks>
+        internal void PrepareRefinementBoard(IReadOnlyDictionary<int, float?> exposures)
+        {
+            TurnOffRefinementLasers();
+            ApplyExposure(exposures);
+        }
+
+        /// <summary>
+        /// 在同一静止摆位中先以 2D 曝光触发全部相机，再切换到激光曝光并逐路频闪取像。
+        /// 两类帧齐全且光源关闭后才移交图像，任一步失败都释放已取得的帧。
+        /// </summary>
+        /// <param name="boardExposure">按相机 ID 提供的圆点板手动曝光，单位为微秒。</param>
+        /// <param name="laserExposure">按相机 ID 提供的激光手动曝光，单位为微秒，先于频闪配置下发。</param>
+        /// <param name="intervalMs">两路激光取像之间的附加等待时间，单位为毫秒，须大于零。</param>
+        /// <returns>均按相机配置顺序排列的板图和激光图，调用方拥有图像并负责释放。</returns>
+        /// <exception cref="ArgumentOutOfRangeException">逐路采集间隔不是正整数。</exception>
+        /// <remarks>从后台串行调用。失败时调用方还须尝试关闭所有激光并断开设备，清理未完成的触发。</remarks>
+        internal (HImage[] Board, HImage[] Laser) CaptureRefinementPair(IReadOnlyDictionary<int, float?> boardExposure,
+            IReadOnlyDictionary<int, float?> laserExposure, int intervalMs)
+        {
+            if (intervalMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(intervalMs), "相机取像间隔须大于零。");
+
+            HImage[] board = null, laser = null;
+            try
+            {
+                PrepareRefinementBoard(boardExposure);
+                board = Capture();
+                ApplyExposure(laserExposure);
+                laser = CaptureSequential(intervalMs);
+                TurnOffRefinementLasers();
+                return (board, laser);
+            }
+            catch
+            {
+                foreach (HImage image in (board ?? Array.Empty<HImage>()).Concat(laser ?? Array.Empty<HImage>()))
+                    image.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>关闭各路 Line1 静态输出，个别相机失败时仍尝试关闭其余光源。</summary>
+        /// <exception cref="AggregateException">至少一台设备无法进入静态关闭电平，包含各路具体错误。</exception>
+        /// <remarks>从后台串行调用，执行期间不得触发相机或释放设备。</remarks>
+        internal void TurnOffRefinementLasers()
+        {
+            var errors = new List<Exception>();
+            for (int i = 0; i < cameras.Count; i++)
+            {
+                try { SetLine1(i, false); }
+                catch (InvalidOperationException error) { errors.Add(error); }
+            }
+            if (errors.Count != 0)
+                throw new AggregateException("微调相机的激光输出关闭失败。", errors);
         }
 
         /// <summary>
@@ -228,7 +291,8 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 以配置顺序采集一轮点云验证图像。先恢复所有 Line1 为曝光同步，再逐台清缓存、软件触发和取帧。
+        /// 以配置顺序采集一轮点云验证图像。先将所有 Line1 从手动电平切换到曝光同步频闪，
+        /// 再逐台清缓存、软件触发和取帧。
         /// 取完当前帧后等待指定间隔，保证下一台在这一轮的曝光及传输结束后才触发。
         /// 任一步失败时释放已取得的图像，调用方应重新连接以清除待处理的触发。
         /// </summary>
@@ -242,8 +306,8 @@ namespace MultiCameraCalibration
             if (intervalMs <= 0)
                 throw new ArgumentOutOfRangeException(nameof(intervalMs), "相机取像间隔须大于零。");
 
-            foreach (CameraLine1 line in line1Outputs)
-                line.UseExposureSync();
+            for (int i = 0; i < cameras.Count; i++)
+                UseLine1ExposureSync(i);
 
             var images = new HImage[cameras.Count];
             try
@@ -280,15 +344,26 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 独立控制一台已连接相机的 Line1 常亮。供定位光源和检查激光线使用。
+        /// 将一台已连接相机的 Line1 切换到手动电平并点亮或熄灭光源，供独立检查使用。
         /// 从后台串行调用，运行期间同一相机组不可触发取像或关闭。
         /// </summary>
         /// <param name="index">相机在已连接配置中的从零开始的索引。</param>
-        /// <param name="enabled">为真时手动点亮，为假时恢复曝光同步。</param>
+        /// <param name="enabled">为真时手动点亮，为假时手动熄灭。两者均保持静态输出模式。</param>
         /// <exception cref="InvalidOperationException">设备无法切换 Line1 输出状态。</exception>
         public void SetLine1(int index, bool enabled)
         {
             line1Outputs[index].SetManual(enabled);
+        }
+
+        /// <summary>
+        /// 配置指定相机的 Line1 为曝光同步频闪，用于逐台取像前和微调故障恢复。
+        /// 调用时须已应用曝光，且本组不存在并发的取像或关闭操作。
+        /// </summary>
+        /// <param name="index">相机在已连接配置中的从零开始的索引。</param>
+        /// <exception cref="InvalidOperationException">相机不支持所需的频闪参数，或 SDK 无法完成切换。</exception>
+        internal void UseLine1ExposureSync(int index)
+        {
+            line1Outputs[index].UseExposureSync();
         }
 
         /// <summary>
@@ -337,7 +412,8 @@ namespace MultiCameraCalibration
         /// <param name="device">已按序列号唯一匹配的设备描述。</param>
         /// <param name="exposure">手动曝光时间，单位为微秒，空值沿用设备设置。</param>
         /// <param name="configureImaging">可为空。用于采集前应用临时成像设置，返回的恢复操作由相机组管理。</param>
-        private void Open(int index, CameraDevice device, float? exposure, Func<int, MvCamera, Action> configureImaging)
+        /// <param name="preserveExposure">为真时在设置曝光前记录自动模式或手动曝光值，关闭设备时恢复。</param>
+        private void Open(int index, CameraDevice device, float? exposure, Func<int, MvCamera, Action> configureImaging, bool preserveExposure)
         {
             var camera = new MvCamera();
             handles[index] = camera;
@@ -375,6 +451,8 @@ namespace MultiCameraCalibration
                         "设置软件触发源");
             }
 
+            if (preserveExposure)
+                restoreExposure[index] = SnapshotExposure(index);
             restoreImaging[index] = configureImaging?.Invoke(index, camera);
             SetExposure(index, exposure);
             Check(index, camera.MV_CC_StartGrabbing_NET(), "启动采集");
@@ -395,6 +473,25 @@ namespace MultiCameraCalibration
             MvCamera camera = handles[index];
             Check(index, camera.MV_CC_SetEnumValue_NET("ExposureAuto", (uint)Cam.ExposureAuto.Off), "关闭自动曝光");
             Check(index, camera.MV_CC_SetFloatValue_NET("ExposureTime", exposure.Value), "设置曝光时间");
+        }
+
+        /// <summary>记录设备的原曝光模式。手动模式另记录原曝光时间，以便从微调返回二维取像时恢复成像条件。</summary>
+        /// <param name="index">已打开的相机在当前组中的配置索引。</param>
+        /// <returns>停止采集后、关闭句柄前调用的恢复操作。</returns>
+        /// <exception cref="InvalidOperationException">MVS 无法读取或恢复曝光参数。</exception>
+        private Action SnapshotExposure(int index)
+        {
+            MvCamera device = handles[index];
+            var mode = new MvCamera.MVCC_ENUMVALUE();
+            Check(index, device.MV_CC_GetEnumValue_NET("ExposureAuto", ref mode), "保存原自动曝光模式");
+            uint originalMode = mode.nCurValue;
+            if (originalMode != (uint)Cam.ExposureAuto.Off)
+                return () => Check(index, device.MV_CC_SetEnumValue_NET("ExposureAuto", originalMode), "恢复原自动曝光模式");
+
+            var exposure = new MvCamera.MVCC_FLOATVALUE();
+            Check(index, device.MV_CC_GetFloatValue_NET("ExposureTime", ref exposure), "保存原手动曝光时间");
+            float originalExposure = exposure.fCurValue;
+            return () => SetExposure(index, originalExposure);
         }
 
         /// <summary>
@@ -505,7 +602,7 @@ namespace MultiCameraCalibration
         }
 
         /// <summary>
-        /// 依次停止采集、撤销手动 Line1 输出、恢复临时成像设置、关闭设备并销毁句柄。
+        /// 依次停止采集、撤销手动 Line1 输出、恢复已保存的成像窗口和曝光、关闭设备并销毁句柄。
         /// 即使个别 SDK 操作失败也尝试释放其他设备，
         /// 完成后合并报告释放错误。调用前须结束所有取像、设参和连接任务。
         /// </summary>
@@ -539,6 +636,15 @@ namespace MultiCameraCalibration
                         errors.Add(ex);
                     }
                     restoreImaging[i] = null;
+                    try
+                    {
+                        restoreExposure[i]?.Invoke();
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(ex);
+                    }
+                    restoreExposure[i] = null;
                     Release(i, camera.MV_CC_CloseDevice_NET, "关闭设备", errors);
                     opened[i] = false;
                 }

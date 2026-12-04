@@ -87,7 +87,6 @@
                     <Button x:Name="CaptureButton" Content="采集并融合" Click="CaptureClicked" FontWeight="SemiBold" />
                     <TextBlock Text="间隔（ms）" Style="{StaticResource FieldLabel}" ToolTip="上一台取帧完成后，到下一台触发前的等待时间。" />
                     <TextBox x:Name="IntervalInput" Text="100" Width="52" VerticalAlignment="Center" />
-                    <Button x:Name="RefinementButton" Content="激光外参微调…" Click="RefinementClicked" />
                     <Button x:Name="OfflineButton" Content="打开离线图像组…" Click="OfflineClicked"
                             ToolTip="从首台相机的 CamN 文件夹选图，其余文件夹使用相同文件名。" />
                 </StackPanel>
@@ -133,9 +132,9 @@
                         <Button x:Name="ApplyExposureButton" Content="应用曝光" Click="ApplyExposureClicked"
                                 ToolTip="向已连接的相机应用填写的曝光时间。留空的相机保留当前设置。" />
                         <Button x:Name="LineOnButton" Content="打开 Line1" Click="LineOnClicked"
-                                ToolTip="手动点亮当前选中相机的光源。" />
+                                ToolTip="切换到电平控制并持续点亮当前选中相机的光源。" />
                         <Button x:Name="LineOffButton" Content="关闭 Line1" Click="LineOffClicked"
-                                ToolTip="停止当前选中相机常亮，恢复曝光同步。" Margin="0" />
+                                ToolTip="切换到电平控制并持续熄灭。点击采集并融合才会恢复曝光同步。" Margin="0" />
                     </StackPanel>
                     <TextBlock x:Name="PreviewTitle" Grid.Row="3" Text="激光中心线" Style="{StaticResource PanelTitle}" Margin="0,12,0,8" />
                     <Border Grid.Row="4" Background="#111D29" ClipToBounds="True">

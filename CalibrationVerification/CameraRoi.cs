@@ -68,6 +68,26 @@ namespace CalibrationVerification
         }
 
         /// <summary>
+        /// 没有取像窗口配置时，连接阶段从设备核对尺寸、硬件偏移和翻转状态。
+        /// 只接受与内参尺寸一致且从原生像素原点开始的图像，避免把未知裁剪起点或方向用于投影。
+        /// </summary>
+        /// <param name="device">当前线程独占使用的 MVS 设备，已打开但尚未启动采集流。</param>
+        /// <param name="name">用于报告几何节点读取失败或窗口不匹配的相机名称。</param>
+        /// <param name="width">内参使用的图像宽度，单位为像素，须为正数。</param>
+        /// <param name="height">内参使用的图像高度，单位为像素，须为正数。</param>
+        /// <exception cref="InvalidOperationException">硬件节点无法读取，或设备宽高、偏移、方向不符合默认取像条件。</exception>
+        /// <remarks>只读取设备状态。使用此模式的内参须建立在原点为零且不翻转的图像上。</remarks>
+        internal static void VerifyCalibrationWindow(MvCamera device, string name, int width, int height)
+        {
+            var window = ReadDeviceRoi(device, name);
+            if (window.Width != width || window.Height != height || window.X != 0 || window.Y != 0 ||
+                window.ReverseX || window.ReverseY)
+                throw new InvalidOperationException($"{name} 当前取像为 {window.Width}×{window.Height}，" +
+                    $"硬件偏移 X={window.X}、Y={window.Y}，水平翻转{(window.ReverseX ? "开启" : "关闭")}、垂直翻转{(window.ReverseY ? "开启" : "关闭")}。" +
+                    $"默认采集要求内参尺寸 {width}×{height}、零偏移且无翻转。请恢复标定时的取像设置，或勾选「按 Param.xml 设置采集 ROI」。");
+        }
+
+        /// <summary>
         /// 在采集流启动前保存原设置并应用指定 ROI，向设备读回实际参数后才允许使用它重建。
         /// 如果设置部分生效后遇到错误，尝试恢复快照，同时保留原始错误和恢复错误。
         /// </summary>

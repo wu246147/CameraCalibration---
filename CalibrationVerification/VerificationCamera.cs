@@ -26,8 +26,11 @@ namespace CalibrationVerification
         /// <summary>本机到参考相机的 HALCON 行主序刚体矩阵，平移单位为米。</summary>
         internal readonly HTuple CameraToReference;
 
-        /// <summary>加载时所用的原外参和光平面位姿文件路径，供报告追溯。</summary>
+        /// <summary>原外参来源和光平面文件路径，供报告追溯。</summary>
         internal readonly string ExtrinsicPath, LightPath;
+
+        /// <summary>固定内参的来源，可能是文件或主程序当前的二维标定结果。</summary>
+        internal readonly string IntrinsicSource;
 
         /// <summary>读取内参时记录的标定图像宽高，单位为像素。</summary>
         internal readonly int Width, Height;
@@ -61,28 +64,30 @@ namespace CalibrationVerification
             $"ROI {ImageSize}，起点 X={Roi.OffsetX}，Y={Roi.OffsetY}";
 
         /// <summary>
-        /// 读取单台相机的内参、光平面位姿和多相机外参，并预先复合到参考相机的变换。
-        /// 按选项读取取像 ROI。任何文件读取或校验失败时释放本次已创建的 HALCON 元组。
+        /// 从文件或当前二维结果取得单台相机的内外参，读取光平面位姿并复合到参考相机的变换。
+        /// 任一步失败时释放本实例已创建的 HALCON 元组。
         /// </summary>
         /// <param name="id">从目录名解析得到的正整数相机编号。</param>
-        /// <param name="directory">包含 LightInCam.dat 和可选 Param.xml 的目录，也是配套内参缺失时的回退目录。</param>
-        /// <param name="extrinsicPath">本机到共同参考相机的 HALCON 位姿文件完整路径。</param>
+        /// <param name="directory">包含 LightInCam.dat 和可选 Param.xml 的相机目录。</param>
+        /// <param name="intrinsicPath">原生或兼容内参文件路径。传入内参元组时仅用于追溯和设备配置。</param>
+        /// <param name="extrinsicPath">本机到参考相机的文件路径。传入位姿元组时改为来源描述。</param>
         /// <param name="readRoi">为真时要求目录包含有效的 Param.xml 以读取 ROI。</param>
+        /// <param name="intrinsics">可为空。给定时使用副本，调用方负责源元组的生命周期。</param>
+        /// <param name="cameraPose">可为空。给定时借用本机到参考相机的 HALCON 位姿，平移为米。</param>
         /// <exception cref="IOException">文件无法读取或格式无效，错误包含相机和文件信息。</exception>
-        private VerificationCamera(int id, string directory, string extrinsicPath, bool readRoi)
+        private VerificationCamera(int id, string directory, string intrinsicPath, string extrinsicPath, bool readRoi,
+            HTuple intrinsics = null, HTuple cameraPose = null)
         {
             Id = id;
             Name = Path.GetFileName(directory);
             ExtrinsicPath = extrinsicPath;
             LightPath = Path.Combine(directory, "LightInCam.dat");
-            string poseDirectory = Path.GetDirectoryName(extrinsicPath);
-            IntrinsicPath = new[] { Path.Combine(poseDirectory, "camparam.cal"), Path.Combine(poseDirectory, "camparam.dat"),
-                Path.Combine(directory, "camparam.cal"), Path.Combine(directory, "camparam.dat") }
-                .FirstOrDefault(File.Exists) ?? Path.Combine(directory, "camparam.dat");
-            string path = IntrinsicPath;
+            IntrinsicPath = intrinsicPath;
+            IntrinsicSource = intrinsics == null ? intrinsicPath : $"本轮二维标定（输入内参 {intrinsicPath}）";
+            string path = IntrinsicSource;
             try
             {
-                Intrinsics = ReadIntrinsics(path);
+                Intrinsics = intrinsics == null ? ReadIntrinsics(intrinsicPath) : new HTuple(intrinsics);
                 string model = Intrinsics[0].S;
                 if (!model.StartsWith("area_scan_", StringComparison.Ordinal) &&
                     !model.StartsWith("telecentric_area_scan_", StringComparison.Ordinal))
@@ -102,9 +107,9 @@ namespace CalibrationVerification
                 LightPose = ReadPose(path);
                 HOperatorSet.PoseToHomMat3d(LightPose, out LightToCamera);
                 path = extrinsicPath;
-                using (HTuple cameraPose = ReadPose(path))
+                using (HTuple filePose = cameraPose == null ? ReadPose(path) : null)
                 {
-                    HOperatorSet.PoseToHomMat3d(cameraPose, out CameraToReference);
+                    HOperatorSet.PoseToHomMat3d(cameraPose ?? filePose, out CameraToReference);
                     // 先把光平面上的点转到本机，再从本机转到参考相机。
                     HOperatorSet.HomMat3dCompose(CameraToReference, LightToCamera, out LightToReference);
                 }
@@ -117,9 +122,8 @@ namespace CalibrationVerification
         }
 
         /// <summary>
-        /// 按相机编号装载 CamN 目录。整组必须使用同一个参考相机。
-        /// 若没有显式指定参考 ID，从外参目录中查找所有相机共有的参考 ID。启用 ROI 时逐路校验对应的 Param.xml。
-        /// 优先读取外参目录中的配套内参，随后回退到参数目录。同一目录优先使用 camparam.cal。
+        /// 装载点云验证参数。沿用参数目录中的 camparam.dat，在缺少该文件时读取同目录的 camparam.cal。
+        /// 如未明确指定参考相机，使用整组唯一的公共外参文件名。
         /// </summary>
         /// <param name="root">相机参数组根目录。应包含至少两个相机子目录。</param>
         /// <param name="extrinsicRoot">外参批次根目录。为空时从相机参数组读取外参。</param>
@@ -127,7 +131,31 @@ namespace CalibrationVerification
         /// <param name="readRoi">为真时从各 CamN 目录的 Param.xml 读取 ROI，默认沿用标定图像尺寸。</param>
         /// <returns>按 ID 升序排列的相机及参考 ID。调用方负责释放所有成功加载的相机。</returns>
         /// <exception cref="IOException">参数目录、文件、相机编号或公共参考关系不满足要求。</exception>
-        internal static (VerificationCamera[] Cameras, int Reference) Load(string root, string extrinsicRoot, int? reference, bool readRoi = false)
+        internal static (VerificationCamera[] Cameras, int Reference) Load(string root, string extrinsicRoot, int? reference, bool readRoi = false) =>
+            LoadDirectories(root, extrinsicRoot, reference, readRoi, false);
+
+        /// <summary>从内存中的二维标定结果创建微调参数，避免为微调先导出内外参。</summary>
+        /// <param name="id">二维会话的正整数相机 ID。</param>
+        /// <param name="directory">本机已验收光平面和可选 ROI 的目录。</param>
+        /// <param name="intrinsicPath">二维会话的起始内参路径，用于报告追溯。</param>
+        /// <param name="intrinsics">本轮采用的内参，调用期间借用并复制。</param>
+        /// <param name="cameraPose">本机到参考相机的位姿，平移以米为单位，调用期间借用。</param>
+        /// <param name="readRoi">为真时读取并校验本机 Param.xml。</param>
+        /// <returns>持有独立参数副本的相机，由调用方释放。</returns>
+        internal static VerificationCamera FromCalibration(int id, string directory, string intrinsicPath,
+            HTuple intrinsics, HTuple cameraPose, bool readRoi) =>
+            new VerificationCamera(id, directory, intrinsicPath, "主程序本轮二维标定结果", readRoi, intrinsics, cameraPose);
+
+        /// <summary>按编号加载 CamN 参数并推断公共参考相机。微调加载历史批次时优先取外参旁的配套内参。</summary>
+        /// <param name="root">包含至少两个 CamN 相机参数目录的父目录。</param>
+        /// <param name="extrinsicRoot">外参批次目录，空值表示从参数目录读取。</param>
+        /// <param name="reference">可选的参考相机 ID，留空时要求各路唯一的公共参考。</param>
+        /// <param name="readRoi">为真时从各 CamN 目录读取并校验 Param.xml。</param>
+        /// <param name="preferPairedIntrinsics">为真时优先读取外参目录的配套内参，否则沿用验证程序的参数目录。</param>
+        /// <returns>按 ID 升序排列的相机及参考 ID，由调用方释放各台相机。</returns>
+        /// <exception cref="IOException">目录、参数文件或外参参考关系无效。</exception>
+        internal static (VerificationCamera[] Cameras, int Reference) LoadDirectories(string root, string extrinsicRoot,
+            int? reference, bool readRoi, bool preferPairedIntrinsics)
         {
             var entries = new SortedDictionary<int, string>();
             foreach (string directory in Directory.EnumerateDirectories(root))
@@ -171,8 +199,15 @@ namespace CalibrationVerification
             {
                 foreach (var entry in entries)
                 {
-                    string posePath = Path.Combine(poseDirectories[cameras.Count], poseName);
-                    cameras.Add(new VerificationCamera(entry.Key, entry.Value, posePath, readRoi));
+                    string poseDirectory = poseDirectories[cameras.Count];
+                    string native = Path.Combine(entry.Value, "camparam.cal");
+                    string compatible = Path.Combine(entry.Value, "camparam.dat");
+                    string[] intrinsicPaths = preferPairedIntrinsics
+                        ? new[] { Path.Combine(poseDirectory, "camparam.cal"), Path.Combine(poseDirectory, "camparam.dat"), native, compatible }
+                        : new[] { compatible, native };
+                    string intrinsic = intrinsicPaths.FirstOrDefault(File.Exists) ?? compatible;
+                    cameras.Add(new VerificationCamera(entry.Key, entry.Value, intrinsic,
+                        Path.Combine(poseDirectory, poseName), readRoi));
                 }
                 return (cameras.ToArray(), reference.Value);
             }

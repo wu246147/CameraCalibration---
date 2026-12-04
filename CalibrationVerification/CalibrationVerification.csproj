@@ -22,6 +22,7 @@
     <Compile Include="..\CameraGroup.cs" Link="CameraSdk\CameraGroup.cs" />
     <Compile Include="..\CameraInput.cs" Link="CameraSdk\CameraInput.cs" />
     <Compile Include="..\CameraLine1.cs" Link="CameraSdk\CameraLine1.cs" />
+    <Compile Include="..\LaserProjection.cs" Link="LaserProjection.cs" />
     <Compile Include="$(LightPlaneProjectDir)\BaslerCamera\MVCamera.cs" Link="CameraSdk\MVCamera.cs" />
   </ItemGroup>
   <Target Name="CheckCalibrationDependencies" BeforeTargets="ResolveReferences">

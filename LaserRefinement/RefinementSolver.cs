@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows.Media.Media3D;
 
-namespace CalibrationVerification
+namespace MultiCameraCalibration.LaserRefinement
 {
     /// <summary>
     /// 一个摆位对单路外参的约束。板面来自参考相机，激光点保留在观测相机坐标中。

@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
 using HalconDotNet;
+using MultiCameraCalibration;
 
 namespace CalibrationVerification
 {
@@ -150,7 +151,7 @@ namespace CalibrationVerification
                 HImage input = scaled ?? gray ?? image;
                 var contours = new StreamGeometry();
                 var points = new Point3DCollection();
-                using (HXLDCont lines = DetectLines(input, sigma, low, high))
+                using (HXLDCont lines = LaserProjection.DetectLines(input, sigma, low, high))
                 using (StreamGeometryContext drawing = contours.Open())
                 {
                     int count = lines.CountObj();
@@ -176,7 +177,7 @@ namespace CalibrationVerification
                                 using (HTuple calibrationRows = offsetY == 0 ? null : rows + offsetY)
                                 using (HTuple calibrationColumns = offsetX == 0 ? null : columns + offsetX)
                                 {
-                                    IntersectPlane(camera.Intrinsics, camera.LightPose,
+                                    LaserProjection.IntersectPlane(camera.Intrinsics, camera.LightPose,
                                         calibrationRows ?? rows, calibrationColumns ?? columns, out HTuple x, out HTuple y);
                                     using (x)
                                     using (y)
@@ -199,26 +200,6 @@ namespace CalibrationVerification
                 return new LaserResult(preview, contours, points);
             }
         }
-
-        /// <summary>使用验证界面的亮线提取方式获取亚像素中心线，供融合预览和外参微调共用。</summary>
-        /// <param name="image">借用已规范化为单通道字节灰度的 HALCON 图像。</param>
-        /// <param name="sigma">有限正数，高斯尺度，单位为像素。</param>
-        /// <param name="low">有限非负数，滞后连接的低响应阈值。</param>
-        /// <param name="high">不小于低阈值的有限正数，滞后连接的高响应阈值。</param>
-        /// <returns>亚像素亮线轮廓，由调用方释放。</returns>
-        internal static HXLDCont DetectLines(HImage image, double sigma, double low, double high) =>
-            image.LinesGauss(sigma, low, high, "light", "false", "none", "false");
-
-        /// <summary>用固定内参把标定像素反投影到指定局部坐标系的 z=0 平面，保留米单位。</summary>
-        /// <param name="intrinsics">借用 HALCON 内参元组，调用期间保持有效。</param>
-        /// <param name="pose">平面到观察相机的 HALCON 位姿，平移为米。</param>
-        /// <param name="rows">标定像素行坐标，包括已恢复的 ROI 偏移。</param>
-        /// <param name="columns">与行等长的标定像素列坐标。</param>
-        /// <param name="x">交点局部 X 坐标，单位为米，由调用方释放。</param>
-        /// <param name="y">交点局部 Y 坐标，单位为米，由调用方释放。</param>
-        internal static void IntersectPlane(HTuple intrinsics, HTuple pose, HTuple rows, HTuple columns,
-            out HTuple x, out HTuple y) =>
-            HOperatorSet.ImagePointsToWorldPlane(intrinsics, pose, rows, columns, "m", out x, out y);
 
         /// <summary>
         /// 将光平面 z=0 上的交点变换到参考相机，并丢弃非有限坐标和位于本机相机背面的交点。
